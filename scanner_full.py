@@ -46,6 +46,7 @@ from dashboard_server import (
     invalidate_rs_cache,
     warm_rs_cache,
     load_persisted_caches,
+    warm_stock_info_cache,
     TS_POOL_CONFIG,
     HMAP_COLS_CONFIG,
     _rs_score_cache,
@@ -322,7 +323,9 @@ def _extract_heatmap_fallback(df):
     }
 
 def fetch_heatmap_data() -> tuple:
-    need = _HEATMAP_NEED_SYMBOLS
+    with cache_lock:
+        extra = {s for s in history_cache.keys() if s and s not in ("VNINDEX", "VN30", "HNX", "UPCOM")}
+    need = list(set(_HEATMAP_NEED_SYMBOLS) | extra) if extra else _HEATMAP_NEED_SYMBOLS
     ts_log = datetime.now(TZ_VN).strftime('%H:%M:%S')
     result = {}
     try:
@@ -341,8 +344,13 @@ def fetch_heatmap_data() -> tuple:
                 vol = float(it.get('nmTotalTradedQty') or 0)
                 tot_val = float(it.get('nmTotalTradedValue') or 0)
                 result[sym] = {
+                    "name": it.get('companyName', ''), "ex": str(it.get('exchange') or 'HOSE').upper(),
                     "price": close, "pct": 0.0 if not math.isfinite(pct) else pct, "total_value": tot_val,
-                    "open": o, "high": hi, "low": lo, "volume": vol, "date": _parse_trade_date(it)
+                    "ref": ref_p, "ceil": it.get('ceiling', 0), "floor": it.get('floor', 0),
+                    "open": o, "high": hi, "low": lo, "volume": vol, "date": _parse_trade_date(it),
+                    "b1": it.get('b1', 0), "b1v": it.get('b1v', 0), "b2": it.get('b2', 0), "b2v": it.get('b2v', 0), "b3": it.get('b3', 0), "b3v": it.get('b3v', 0),
+                    "a1": it.get('a1', 0), "a1v": it.get('a1v', 0), "a2": it.get('a2', 0), "a2v": it.get('a2v', 0), "a3": it.get('a3', 0), "a3v": it.get('a3v', 0),
+                    "bu": it.get('bu', 0), "sd": it.get('sd', 0), "fbval": it.get('fbval', 0), "fsval": it.get('fsval', 0)
                 }
             else:
                 with cache_lock:
@@ -362,7 +370,7 @@ def fetch_heatmap_data() -> tuple:
             print(f"  [{ts_log}] 🗺 SSI Priceboard không khả dụng → Fallback lấy {len(result)}/{len(need)} mã từ Cache VNDirect")
 
     with cache_lock:
-        for idx_sym in ("VNINDEX", "VN30"):
+        for idx_sym in ("VNINDEX", "VN30", "HNX", "UPCOM"):
             df = history_cache.get(idx_sym)
             if df is not None and len(df) >= 2:
                 result[idx_sym] = _extract_heatmap_fallback(df)
@@ -386,10 +394,15 @@ def fetch_extra_quotes(syms: list) -> dict:
             pct = round((close - ref_p) / ref_p * 100, 2) if ref_p > 0 else 0.0
             o = float(it.get('openPrice') or close)
             result[sym.upper().strip()] = {
+                "name": it.get('companyName', ''), "ex": str(it.get('exchange') or 'HOSE').upper(),
                 "price": close, "pct": pct, "open": o,
+                "ref": ref_p, "ceil": it.get('ceiling', 0), "floor": it.get('floor', 0),
                 "high": max(float(it.get('highest') or close), o, close),
                 "low": min(float(it.get('lowest') or close), o, close),
-                "volume": float(it.get('nmTotalTradedQty') or 0), "date": _parse_trade_date(it)
+                "volume": float(it.get('nmTotalTradedQty') or 0), "date": _parse_trade_date(it),
+                "b1": it.get('b1', 0), "b1v": it.get('b1v', 0), "b2": it.get('b2', 0), "b2v": it.get('b2v', 0), "b3": it.get('b3', 0), "b3v": it.get('b3v', 0),
+                "a1": it.get('a1', 0), "a1v": it.get('a1v', 0), "a2": it.get('a2', 0), "a2v": it.get('a2v', 0), "a3": it.get('a3', 0), "a3v": it.get('a3v', 0),
+                "bu": it.get('bu', 0), "sd": it.get('sd', 0), "fbval": it.get('fbval', 0), "fsval": it.get('fsval', 0)
             }
     except Exception as e:
         print(f"  ❌ fetch_extra_quotes lỗi: {e}")
@@ -584,7 +597,7 @@ cache_symbol_set = set(SIGNAL_SCAN_SYMBOLS) | set(TS_POOL_CONFIG) | heatmap_symb
 _HEATMAP_NEED_SYMBOLS = list(set(_HEATMAP_NEED_SYMBOLS) | set(SIGNAL_SCAN_SYMBOLS))
 symbols_to_scan = list(dict.fromkeys(SIGNAL_SCAN_SYMBOLS))
 symbols_to_rs = list(dict.fromkeys(cache_symbol_set))
-symbols_to_cache = list(dict.fromkeys(symbols_to_rs + ["VNINDEX", "VN30"]))
+symbols_to_cache = list(dict.fromkeys(symbols_to_rs + ["VNINDEX", "VN30", "HNX", "UPCOM"]))
 
 # =============================================================================
 # BƯỚC 5: HÀM TÍNH CHỈ BÁO
@@ -1284,14 +1297,21 @@ def _fetch_priceboard_batch(symbols: list[str]) -> list[dict]:
                         if high_p <= 0: high_p = ref_p
                         if low_p <= 0: low_p = ref_p
                         
-                        display_price = match_p if match_p > 0 else (project_open if project_open > 0 else ref_p)
+                        display_price = project_open if (str(it.get('session') or it.get('exchangeSession') or '').upper() == 'ATC' and project_open > 0) else (match_p if match_p > 0 else (project_open if project_open > 0 else ref_p))
                         open_price = open_p if open_p > 0 else display_price
                         
                         total_vol = float(it.get('nmTotalTradedQty') or it.get('stockVol') or 0.0)
                         total_val = float(it.get('nmTotalTradedValue') or 0.0)
+                        b1 = float(it.get('best1Bid') or 0.0) / 1000.0
+                        b2 = float(it.get('best2Bid') or 0.0) / 1000.0
+                        b3 = float(it.get('best3Bid') or 0.0) / 1000.0
+                        a1 = float(it.get('best1Offer') or 0.0) / 1000.0
+                        a2 = float(it.get('best2Offer') or 0.0) / 1000.0
+                        a3 = float(it.get('best3Offer') or 0.0) / 1000.0
                         
                         results.append({
-                            'stockSymbol': sym,
+                            'stockSymbol': sym, 'exchange': it.get('exchange') or '',
+                            'companyName': (it.get('companyNameVi') or it.get('clientName') or '').replace('Công ty Cổ phần', 'CTCP').replace('Công ty cổ phần', 'CTCP').strip(),
                             'refPrice': ref_p,
                             'floor': floor_p,
                             'ceiling': ceil_p,
@@ -1303,7 +1323,17 @@ def _fetch_priceboard_batch(symbols: list[str]) -> list[dict]:
                             'nmTotalTradedQty': total_vol,
                             'nmTotalTradedValue': total_val,
                             'openPrice': open_price,
-                            'tradingDate': it.get('tradingDate') or it.get('date') or ''
+                            'tradingDate': it.get('tradingDate') or it.get('date') or '',
+                            'b1': b1, 'b1v': float(it.get('best1BidVol') or 0.0),
+                            'b2': b2, 'b2v': float(it.get('best2BidVol') or 0.0),
+                            'b3': b3, 'b3v': float(it.get('best3BidVol') or 0.0),
+                            'a1': a1, 'a1v': float(it.get('best1OfferVol') or 0.0),
+                            'a2': a2, 'a2v': float(it.get('best2OfferVol') or 0.0),
+                            'a3': a3, 'a3v': float(it.get('best3OfferVol') or 0.0),
+                            'bu': float(it.get('stockBUVol') or 0.0),
+                            'sd': float(it.get('stockSDVol') or 0.0),
+                            'fbval': float(it.get('buyForeignValue') or 0.0),
+                            'fsval': float(it.get('sellForeignValue') or 0.0),
                         })
         except Exception:
             pass
@@ -1325,7 +1355,7 @@ def load_history_for_symbol(symbol: str):
 
 def build_history_cache(symbols: list, current_date: date):
     ts = datetime.now(TZ_VN).strftime('%H:%M:%S')
-    print(f"\n📦 [{ts}] Nạp cache lịch sử {len(symbols)} mã [DChart đa luồng]...")
+    print(f"\n🌐 [{ts}] Nạp cache lịch sử {len(symbols)} mã [DChart đa luồng]...")
     new_history = {}
     with ThreadPoolExecutor(max_workers=4) as executor:
         futures = {executor.submit(load_history_for_symbol, s): s for s in symbols}
@@ -1344,6 +1374,7 @@ def build_history_cache(symbols: list, current_date: date):
     invalidate_rs_cache()
     warm_rs_cache()
     warm_market_health_cache()
+    threading.Thread(target=warm_stock_info_cache, args=(symbols_to_rs,), daemon=True).start()
     export_market_bundle(history_cache, cache_lock)
     ts = datetime.now(TZ_VN).strftime('%H:%M:%S')
     print(f"✅ [{ts}] Hoàn tất nạp cache: {len(new_history)}/{len(symbols)} mã sẵn sàng.")
@@ -1506,7 +1537,7 @@ def sync_heatmap_to_history(h_data: dict):
     now_time = int(now_vn.strftime("%H%M%S"))
     default_date = _expected_last_session(now_vn.date(), now_time)
     for symbol, row in h_data.items():
-        if symbol not in cache_symbol_set:
+        if symbol not in history_cache:
             continue
         try:
             bar_date_str = row.get('date')
@@ -2317,7 +2348,7 @@ def run_scan_cycle(symbols: list, now_time: int, alerted_today: dict, momentum_t
                     last_bar_update[s] = time.time()
                 except Exception: pass
 
-    threading.Thread(target=lambda: (_fallback_fetch(missing_extra), [ensure_symbol_live_in_cache(i) for i in ("VNINDEX", "VN30")]), daemon=True).start()
+    threading.Thread(target=lambda: (_fallback_fetch(missing_extra), [ensure_symbol_live_in_cache(i) for i in ("VNINDEX", "VN30", "HNX", "UPCOM")]), daemon=True).start()
 
     if missing_scan:
         _fallback_fetch(missing_scan)

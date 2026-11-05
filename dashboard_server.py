@@ -137,7 +137,7 @@ _market_health_lock = threading.Lock()
 
 _rs_score_cache = {"scores": {}, "asof": None}
 _rs_score_lock = threading.Lock()
-_RS_EXCLUDE_SYMBOLS = {"VNINDEX", "VN30"}
+_RS_EXCLUDE_SYMBOLS = {"VNINDEX", "VN30", "HNX", "UPCOM"}
 _RS_LOOKBACK_WEIGHTS = ((10, 0.5), (20, 0.3), (50, 0.2))
 _RS_REQUIRED_BARS = max(days for days, _ in _RS_LOOKBACK_WEIGHTS) + 1
 _RS_SMOOTH_DAYS = 5
@@ -156,6 +156,9 @@ _RS_SCORE_CACHE_FILE = os.environ.get("RS_SCORE_CACHE_FILE", os.path.join(_DASHB
 _MARKET_HEALTH_CACHE_FILE = os.environ.get("MARKET_HEALTH_CACHE_FILE", os.path.join(_DASHBOARD_DATA_DIR, "market_health.json"))
 _HEATMAP_CACHE_FILE = os.path.join(_DASHBOARD_DATA_DIR, "heatmap.json")
 _MARKET_BUNDLE_FILE = os.path.join(_DASHBOARD_DATA_DIR, "market_bundle.json")
+_STOCK_INFO_CACHE_FILE = os.path.join(_DASHBOARD_DATA_DIR, "stock_info_cache.json")
+_stock_info_cache: dict = {"date": None, "symbols": {}}
+_stock_info_lock, _stock_info_fetching = threading.Lock(), set()
 
 def _save_market_health_to_disk():
     try:
@@ -303,6 +306,7 @@ def load_persisted_caches():
     _load_market_health_from_disk()
     _load_heatmap_from_disk()
     _load_rs_scores_from_disk()
+    _load_stock_info_from_disk()
     _disk_caches_loaded = True
 
 VND_BASE = "https://api-finfo.vndirect.com.vn/v4"
@@ -565,6 +569,109 @@ def api_proprietary_flow():
     except Exception as e:
         print(f"  [Dashboard] ❌ Fetch dữ liệu tự doanh lỗi: {e}")
         return jsonify({"ok": False, "message": str(e), "rows": []}), 502
+
+
+def _save_stock_info_to_disk():
+    try:
+        tmp = _STOCK_INFO_CACHE_FILE + ".tmp"; os.makedirs(os.path.dirname(_STOCK_INFO_CACHE_FILE), exist_ok=True)
+        with _stock_info_lock: payload = {"version": 3, "date": _stock_info_cache.get("date"), "updated_at": datetime.now(TZ_VN).strftime('%Y-%m-%d %H:%M:%S'), "symbols": _stock_info_cache.get("symbols", {})}
+        with open(tmp, "w", encoding="utf-8") as f: json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, _STOCK_INFO_CACHE_FILE)
+    except Exception as e: print(f"  [Dashboard] ⚠️  Lưu STOCK_INFO cache xuống đĩa lỗi: {e}")
+
+def _load_stock_info_from_disk():
+    try:
+        if not os.path.isfile(_STOCK_INFO_CACHE_FILE): return
+        with open(_STOCK_INFO_CACHE_FILE, "r", encoding="utf-8") as f: saved = json.load(f)
+        if isinstance(saved, dict) and saved.get("version") == 3 and saved.get("symbols"):
+            with _stock_info_lock: _stock_info_cache["date"], _stock_info_cache["symbols"] = saved.get("date"), saved.get("symbols", {})
+            d_str = saved.get("date") or ""
+            print(f"  [Dashboard] ✅ Nạp lại STOCK_INFO cache từ đĩa: {len(saved['symbols'])} mã" + (f" (phiên {d_str})" if d_str else "") + ".")
+    except Exception as e: print(f"  [Dashboard] ⚠️  Nạp STOCK_INFO cache từ đĩa lỗi: {e}")
+
+_VND_RATIO_LIST = "MARKETCAP,PRICE_TO_EARNINGS,PRICE_TO_BOOK,EPS_TR,DIVIDEND_YIELD,ROAE_TR_AVG5Q,ROAA_TR_AVG5Q,NET_MARGIN_TR,BETA,FREEFLOAT,FOREIGN_OWNERSHIP"
+def _fetch_single_stock_info(sym):
+    for att in range(2):
+        try:
+            time.sleep(0.08 if att == 0 else 0.35)
+            rf = _vnd_fetch_json(f"{VND_BASE}/foreigns?q=code:{sym}&sort=tradingDate:desc&size=15").get("data", [])
+            rr = _vnd_fetch_json(f"{VND_BASE}/ratios?q=code:{sym}~ratioCode:{_VND_RATIO_LIST}&sort=reportDate:desc&size=200").get("data", [])
+            f10d = [{"date": str(r.get("tradingDate") or ""), "netVal": float(r.get("netVal") or 0.0), "buyVal": float(r.get("buyVal") or r.get("buyingVal") or 0.0), "sellVal": float(r.get("sellVal") or r.get("sellingVal") or 0.0)} for r in reversed(rf)]
+            rm = {}
+            for it in rr:
+                c = it.get("ratioCode")
+                if c and c not in rm and it.get("value") is not None:
+                    try: rm[c] = float(it["value"])
+                    except (ValueError, TypeError): pass
+            cap = rm.get("MARKETCAP"); cap_t = round(cap / 1e9) if (cap and cap > 1e6) else (round(cap) if cap else None)
+            return {"ratios": {"pe": round(rm["PRICE_TO_EARNINGS"], 2) if "PRICE_TO_EARNINGS" in rm else None, "pb": round(rm["PRICE_TO_BOOK"], 2) if "PRICE_TO_BOOK" in rm else None, "eps": round(rm["EPS_TR"], 0) if "EPS_TR" in rm else None, "roe": round(rm["ROAE_TR_AVG5Q"] * 100, 1) if "ROAE_TR_AVG5Q" in rm else None, "roa": round(rm["ROAA_TR_AVG5Q"] * 100, 1) if "ROAA_TR_AVG5Q" in rm else None, "beta": round(rm["BETA"], 2) if "BETA" in rm else None, "ff": round(rm["FREEFLOAT"] * 100, 1) if "FREEFLOAT" in rm else None, "fo": round(rm["FOREIGN_OWNERSHIP"] * 100, 1) if "FOREIGN_OWNERSHIP" in rm else None, "cap": cap_t, "nm": round(rm["NET_MARGIN_TR"] * 100, 1) if "NET_MARGIN_TR" in rm else None}, "foreign_10d": f10d}
+        except Exception:
+            if att == 1: return None
+
+def warm_stock_info_cache(symbols=None, force=False):
+    today_str, now_time = datetime.now(TZ_VN).strftime('%Y-%m-%d'), int(datetime.now(TZ_VN).strftime("%H%M%S"))
+    with _stock_info_lock: c_date = _stock_info_cache.get("date")
+    if not (force or not c_date or (today_str > c_date and now_time >= 83000)): return
+    raw = symbols if symbols is not None else (_get_rs_universe_symbols() if _get_rs_universe_symbols else [])
+    syms = [s for s in (raw or []) if s not in _RS_EXCLUDE_SYMBOLS and "INDEX" not in s]
+    if not syms: return
+    t0 = time.time(); print(f"  [Dashboard] 🌐 Nạp STOCK_INFO cache đa luồng [8 luồng, 0.08s]: {len(syms)} mã...")
+    from concurrent.futures import ThreadPoolExecutor; res = {}
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        futs = {ex.submit(_fetch_single_stock_info, s): s for s in syms}
+        for fut in futs:
+            try: v = fut.result(); (res.__setitem__(futs[fut], v) if v else None)
+            except Exception: pass
+    if len(res) < len(syms):
+        for s in [x for x in syms if x not in res]:
+            v = _fetch_single_stock_info(s); (res.__setitem__(s, v) if v else None)
+    if res:
+        with _stock_info_lock: _stock_info_cache["date"], _ = today_str, _stock_info_cache["symbols"].update(res)
+        _save_stock_info_to_disk(); print(f"  [Dashboard] ✅ Đã lưu STOCK_INFO cache xuống đĩa: {len(res)}/{len(syms)} mã (xong trong {time.time() - t0:.1f}s).")
+    else: print("  [Dashboard] ⚠️ Kéo mới STOCK_INFO từ VNDirect thất bại → Giữ nguyên cache cũ từ đĩa.")
+
+@app.route("/api/stock_info/<symbol>")
+def api_stock_info(symbol):
+    sym = (symbol or "").upper().strip()
+    if not sym or not sym.isalnum(): return jsonify({"ok": False})
+    if sym in _RS_EXCLUDE_SYMBOLS or "INDEX" in sym: return jsonify({"ok": True, "symbol": sym, "is_index": True, "ratios": {}, "foreign_10d": []})
+    with _stock_info_lock:
+        cached = _stock_info_cache.get("symbols", {}).get(sym)
+        if cached and "beta" in cached.get("ratios", {}): return jsonify({"ok": True, "symbol": sym, "ratios": cached.get("ratios", {}), "foreign_10d": cached.get("foreign_10d", [])})
+        already = sym in _stock_info_fetching
+        if not already: _stock_info_fetching.add(sym)
+    if already:
+        for _ in range(25):
+            time.sleep(0.1)
+            with _stock_info_lock:
+                cached = _stock_info_cache.get("symbols", {}).get(sym)
+                if cached and "beta" in cached.get("ratios", {}): return jsonify({"ok": True, "symbol": sym, "ratios": cached.get("ratios", {}), "foreign_10d": cached.get("foreign_10d", [])})
+        return jsonify({"ok": False, "symbol": sym, "ratios": {}, "foreign_10d": []})
+    try: info = _fetch_single_stock_info(sym)
+    finally:
+        with _stock_info_lock: _stock_info_fetching.discard(sym)
+    if info:
+        with _stock_info_lock: _stock_info_cache.setdefault("symbols", {})[sym] = info
+        print(f"  [Dashboard] ℹ️ Mã lạ {sym} ngoài STOCK_INFO cache pool → Tải trực tiếp từ VNDirect & lưu RAM.")
+        return jsonify({"ok": True, "symbol": sym, "ratios": info.get("ratios", {}), "foreign_10d": info.get("foreign_10d", [])})
+    return jsonify({"ok": False, "symbol": sym, "ratios": {}, "foreign_10d": []})
+
+@app.route("/api/stock_foreign_10d/<symbol>")
+def api_stock_foreign_10d(symbol):
+    sym = (symbol or "").upper().strip()
+    if not sym or not sym.isalnum(): return jsonify({"data": []})
+    with _stock_info_lock:
+        cf = _stock_info_cache.get("symbols", {}).get(sym, {}).get("foreign_10d")
+        if cf: return jsonify({"data": cf})
+    now, ck, ttl = time.time(), f"f10d_{sym}", (300 if sym in _RS_EXCLUDE_SYMBOLS or "INDEX" in sym else 43200)
+    with _vnd_lock:
+        if ck in _vnd_cache and (now - _vnd_cache[ck]["ts"] < ttl): return jsonify({"data": _vnd_cache[ck]["data"]})
+    try:
+        rows = _vnd_fetch_json(f"{VND_BASE}/foreigns?q=code:{sym}&sort=tradingDate:desc&size=15").get("data", [])
+        out = [{"date": str(r.get("tradingDate") or ""), "netVal": float(r.get("netVal") or 0.0), "buyVal": float(r.get("buyVal") or r.get("buyingVal") or 0.0), "sellVal": float(r.get("sellVal") or r.get("sellingVal") or 0.0)} for r in reversed(rows)]
+        with _vnd_lock: _vnd_cache[ck] = {"data": out, "ts": now}
+        return jsonify({"data": out})
+    except Exception: return jsonify({"data": []})
 
 
 _VPA_FLAG_COLOR = {1: "#254fcc", 2: "#00ffe5"}
@@ -1171,26 +1278,23 @@ def _fetch_priceboard_batch(symbols: list[str]) -> list[dict]:
                         if high_p <= 0: high_p = ref_p
                         if low_p <= 0: low_p = ref_p
                         
-                        display_price = match_p if match_p > 0 else (project_open if project_open > 0 else ref_p)
+                        display_price = project_open if (str(it.get('session') or it.get('exchangeSession') or '').upper() == 'ATC' and project_open > 0) else (match_p if match_p > 0 else (project_open if project_open > 0 else ref_p))
                         open_price = open_p if open_p > 0 else display_price
                         
-                        total_vol = float(it.get('nmTotalTradedQty') or it.get('stockVol') or 0.0)
-                        total_val = float(it.get('nmTotalTradedValue') or 0.0)
-                        
+                        total_vol, total_val = float(it.get('nmTotalTradedQty') or it.get('stockVol') or 0.0), float(it.get('nmTotalTradedValue') or 0.0)
+                        b = [(float(it.get(f'best{k}Bid') or 0)/1000.0, float(it.get(f'best{k}BidVol') or 0)) for k in (1,2,3)]
+                        a = [(float(it.get(f'best{k}Offer') or 0)/1000.0, float(it.get(f'best{k}OfferVol') or 0)) for k in (1,2,3)]
+                        cname = (it.get('companyNameVi') or it.get('clientName') or '').replace('Công ty Cổ phần', 'CTCP').replace('Công ty cổ phần', 'CTCP').strip()
                         results.append({
-                            'stockSymbol': sym,
-                            'refPrice': ref_p,
-                            'floor': floor_p,
-                            'ceiling': ceil_p,
-                            'highest': high_p,
-                            'lowest': low_p,
-                            'matchedPrice': display_price,
-                            'projectOpen': project_open,
-                            'stockVol': total_vol,
-                            'nmTotalTradedQty': total_vol,
-                            'nmTotalTradedValue': total_val,
-                            'openPrice': open_price,
-                            'tradingDate': it.get('tradingDate') or it.get('date') or ''
+                            'stockSymbol': sym, 'exchange': it.get('exchange') or '', 'companyName': cname,
+                            'refPrice': ref_p, 'floor': floor_p, 'ceiling': ceil_p,
+                            'highest': high_p, 'lowest': low_p, 'matchedPrice': display_price, 'projectOpen': project_open,
+                            'stockVol': total_vol, 'nmTotalTradedQty': total_vol, 'nmTotalTradedValue': total_val,
+                            'openPrice': open_price, 'tradingDate': it.get('tradingDate') or it.get('date') or '',
+                            'b1': b[0][0], 'b1v': b[0][1], 'b2': b[1][0], 'b2v': b[1][1], 'b3': b[2][0], 'b3v': b[2][1],
+                            'a1': a[0][0], 'a1v': a[0][1], 'a2': a[1][0], 'a2v': a[1][1], 'a3': a[2][0], 'a3v': a[2][1],
+                            'bu': float(it.get('stockBUVol') or 0.0), 'sd': float(it.get('stockSDVol') or 0.0),
+                            'fbval': float(it.get('buyForeignValue') or 0.0), 'fsval': float(it.get('sellForeignValue') or 0.0)
                         })
         except Exception:
             pass
@@ -1230,8 +1334,13 @@ def _default_fetch_heatmap_data():
         tot_val = float(it.get('nmTotalTradedValue') or 0)
         
         result[sym] = {
+            "name": it.get('companyName', ''), "ex": str(it.get('exchange') or 'HOSE').upper(),
             "price": close, "pct": pct, "total_value": tot_val,
-            "open": o, "high": hi, "low": lo, "volume": vol, "date": _parse_trade_date(it)
+            "ref": ref_p, "ceil": it.get('ceiling', 0), "floor": it.get('floor', 0),
+            "open": o, "high": hi, "low": lo, "volume": vol, "date": _parse_trade_date(it),
+            "b1": it.get('b1', 0), "b1v": it.get('b1v', 0), "b2": it.get('b2', 0), "b2v": it.get('b2v', 0), "b3": it.get('b3', 0), "b3v": it.get('b3v', 0),
+            "a1": it.get('a1', 0), "a1v": it.get('a1v', 0), "a2": it.get('a2', 0), "a2v": it.get('a2v', 0), "a3": it.get('a3', 0), "a3v": it.get('a3v', 0),
+            "bu": it.get('bu', 0), "sd": it.get('sd', 0), "fbval": it.get('fbval', 0), "fsval": it.get('fsval', 0)
         }
     ts_str = datetime.now(TZ_VN).strftime("%H:%M  %d/%m/%Y")
     return result, ts_str
@@ -1423,6 +1532,32 @@ def _fetch_candle_raw_daily(symbol, from_ts, to_ts):
             continue
     return raw_bars or None
 
+def _fetch_candle_raw_intraday(symbol, resolution="15", from_ts=0, to_ts=0):
+    """Gọi thẳng VNDirect DChart API (resolution=15, 60) cho nến intraday."""
+    symbol = symbol.upper().strip()
+    url = f"https://dchart-api.vndirect.com.vn/dchart/history?resolution={resolution}&symbol={symbol}&from={from_ts}&to={to_ts}"
+    try:
+        res = _vndirect_http_session.get(url, timeout=10)
+        if res.status_code != 200:
+            return None
+        data = res.json()
+    except Exception:
+        return None
+
+    if not data or data.get("s") != "ok" or not data.get("t"):
+        return None
+
+    times, opens, highs, lows, closes, vols = data.get("t", []), data.get("o", []), data.get("h", []), data.get("l", []), data.get("c", []), data.get("v", [])
+    raw_bars = []
+    for i in range(len(times)):
+        try:
+            o, h, l, c, v = float(opens[i]), float(highs[i]), float(lows[i]), float(closes[i]), float(vols[i])
+            if all(math.isfinite(x) and x > 0 for x in (o, h, l, c)):
+                raw_bars.append({"t": int(times[i]), "open": o, "high": h, "low": l, "close": c, "volume": max(0.0, v)})
+        except (IndexError, ValueError, TypeError):
+            continue
+    return raw_bars or None
+
 def _default_calc_signals(df):
     return None, []
 
@@ -1498,9 +1633,12 @@ def fetch_chart_candles(symbol, tf="1D", limit=800, before_date=None):
 
     if before_date:
         try:
-            from datetime import date as _date
-            bd = _date.fromisoformat(str(before_date))
-            to_ts = int(datetime(bd.year, bd.month, bd.day, tzinfo=TZ_VN).timestamp()) - 1
+            if str(before_date).isdigit():
+                to_ts = int(before_date) - 1
+            else:
+                from datetime import date as _date
+                bd = _date.fromisoformat(str(before_date))
+                to_ts = int(datetime(bd.year, bd.month, bd.day, tzinfo=TZ_VN).timestamp()) - 1
         except Exception:
             now_dt = datetime.now(TZ_VN)
             to_ts = int(datetime(now_dt.year, now_dt.month, now_dt.day, tzinfo=TZ_VN).timestamp()) + 86400
@@ -1508,7 +1646,17 @@ def fetch_chart_candles(symbol, tf="1D", limit=800, before_date=None):
         now_dt = datetime.now(TZ_VN)
         to_ts = int(datetime(now_dt.year, now_dt.month, now_dt.day, tzinfo=TZ_VN).timestamp()) + 86400
 
-    if tf_upper in ("1W", "W", "WEEK", "WEEKLY"):
+    if tf_upper in ("15M", "15P", "15"):
+        target_tf = "15m"
+        fetch_limit = limit
+        days_back = max(10, int(limit / 15 * 1.6) + 2)
+        from_ts = max(0, to_ts - days_back * 86400)
+    elif tf_upper in ("1H", "60M", "60"):
+        target_tf = "1h"
+        fetch_limit = limit
+        days_back = max(30, int(limit / 5 * 1.6) + 3)
+        from_ts = max(0, to_ts - days_back * 86400)
+    elif tf_upper in ("1W", "W", "WEEK", "WEEKLY"):
         fetch_limit = limit * 7 + 60; from_ts = max(0, to_ts - fetch_limit * 86400)
         target_tf = "1W"
     elif tf_upper in ("1M", "M", "MONTH", "MONTHLY"):
@@ -1522,56 +1670,60 @@ def fetch_chart_candles(symbol, tf="1D", limit=800, before_date=None):
     try:
         raw_bars = None
         df_cached = None
-        if _get_history_cache:
-            try:
-                with _cache_lock:
-                    cache_dict = _get_history_cache() if callable(_get_history_cache) else _get_history_cache
-                    df_c = cache_dict.get(symbol) if isinstance(cache_dict, dict) else None
-                if df_c is not None and len(df_c) >= 60:
-                    df_cached = df_c; fl = limit if target_tf == "1D" else fetch_limit
-                    df_sub = df_cached[df_cached.index < pd.to_datetime(before_date)].tail(fl) if before_date else df_cached.tail(fl)
-                    raw_bars = []
-                    for row in df_sub.itertuples():
-                        idx_dt = row.Index
-                        t_str = idx_dt.strftime("%Y-%m-%d") if hasattr(idx_dt, 'strftime') else str(idx_dt)[:10]
-                        raw_bars.append({
-                            "t": int(idx_dt.timestamp()),
-                            "time_str": t_str,
-                            "open": float(row.open), "high": float(row.high),
-                            "low": float(row.low), "close": float(row.close),
-                            "volume": float(row.volume)
-                        })
-            except Exception:
-                raw_bars = None
-
-        if not raw_bars or (before_date and len(raw_bars) < 50):
-            raw_bars = _fetch_candle_raw_daily(symbol, from_ts, to_ts)
-            
-            # --- TỐI ƯU (LAZY CACHING): Lưu mã lẻ vào history_cache để tránh spam DStock mỗi 5s ---
-            if raw_bars and not before_date and _get_history_cache:
+        if target_tf in ("15m", "1h"):
+            res_code = "15" if target_tf == "15m" else "60"
+            raw_bars = _fetch_candle_raw_intraday(symbol, res_code, from_ts, to_ts)
+        else:
+            if _get_history_cache:
                 try:
-                    bars_for_df = []
-                    for b in raw_bars:
-                        dt = datetime.fromtimestamp(b["t"] + 25200, timezone.utc).replace(tzinfo=None)
-                        bars_for_df.append({
-                            "time": dt, "open": b["open"], "high": b["high"], 
-                            "low": b["low"], "close": b["close"], "volume": b["volume"]
-                        })
-                    if bars_for_df:
-                        df_new = pd.DataFrame(bars_for_df)
-                        df_new.set_index("time", inplace=True)
-                        if _calc_vpa_flag_fn:
-                            try:
-                                df_new['vpa_flag'] = _calc_vpa_flag_fn(df_new)
-                            except Exception:
-                                pass
-                        df_cached = df_new  # Re-use for VPA calculation
-                        with _cache_lock:
-                            cache_dict = _get_history_cache() if callable(_get_history_cache) else _get_history_cache
-                            if isinstance(cache_dict, dict):
-                                cache_dict[symbol] = df_new
-                except Exception as e:
-                    print(f"  [Dashboard] Lỗi Lazy Cache cho mã {symbol}: {e}")
+                    with _cache_lock:
+                        cache_dict = _get_history_cache() if callable(_get_history_cache) else _get_history_cache
+                        df_c = cache_dict.get(symbol) if isinstance(cache_dict, dict) else None
+                    if df_c is not None and len(df_c) >= 60:
+                        df_cached = df_c; fl = limit if target_tf == "1D" else fetch_limit
+                        df_sub = df_cached[df_cached.index < pd.to_datetime(before_date)].tail(fl) if before_date else df_cached.tail(fl)
+                        raw_bars = []
+                        for row in df_sub.itertuples():
+                            idx_dt = row.Index
+                            t_str = idx_dt.strftime("%Y-%m-%d") if hasattr(idx_dt, 'strftime') else str(idx_dt)[:10]
+                            raw_bars.append({
+                                "t": int(idx_dt.timestamp()),
+                                "time_str": t_str,
+                                "open": float(row.open), "high": float(row.high),
+                                "low": float(row.low), "close": float(row.close),
+                                "volume": float(row.volume)
+                            })
+                except Exception:
+                    raw_bars = None
+
+            if not raw_bars or (before_date and len(raw_bars) < 50):
+                raw_bars = _fetch_candle_raw_daily(symbol, from_ts, to_ts)
+                
+                # --- TỐI ƯU (LAZY CACHING): Lưu mã lẻ vào history_cache để tránh spam DStock mỗi 5s ---
+                if raw_bars and not before_date and _get_history_cache:
+                    try:
+                        bars_for_df = []
+                        for b in raw_bars:
+                            dt = datetime.fromtimestamp(b["t"] + 25200, timezone.utc).replace(tzinfo=None)
+                            bars_for_df.append({
+                                "time": dt, "open": b["open"], "high": b["high"], 
+                                "low": b["low"], "close": b["close"], "volume": b["volume"]
+                            })
+                        if bars_for_df:
+                            df_new = pd.DataFrame(bars_for_df)
+                            df_new.set_index("time", inplace=True)
+                            if _calc_vpa_flag_fn:
+                                try:
+                                    df_new['vpa_flag'] = _calc_vpa_flag_fn(df_new)
+                                except Exception:
+                                    pass
+                            df_cached = df_new  # Re-use for VPA calculation
+                            with _cache_lock:
+                                cache_dict = _get_history_cache() if callable(_get_history_cache) else _get_history_cache
+                                if isinstance(cache_dict, dict):
+                                    cache_dict[symbol] = df_new
+                    except Exception as e:
+                        print(f"  [Dashboard] Lỗi Lazy Cache cho mã {symbol}: {e}")
     except Exception as exc:
         return None, str(exc)
     if not raw_bars:
@@ -1621,21 +1773,23 @@ def fetch_chart_candles(symbol, tf="1D", limit=800, before_date=None):
                 except Exception as e:
                     print(f"  [Dashboard] ❌ Fallback live price cho {symbol} lỗi: {e}")
 
-    # Áp dụng dữ liệu live vào cây nến cuối cùng nếu có
-    if live_data:
+    # Áp dụng dữ liệu live vào cây nến cuối cùng nếu có (phải trùng ngày)
+    if live_data and raw_bars and not before_date:
         last_b = raw_bars[-1]
-        live_d = live_data.get("date")
-        dt_str = last_b.get("time_str") or time.strftime("%Y-%m-%d", time.gmtime(last_b["t"] + 25200))
-        if live_d and live_d == dt_str:
-            for k in ("open", "high", "low", "volume"):
-                if live_data.get(k) is not None: last_b[k] = live_data[k]
-            if live_data.get("price") is not None: 
-                last_b["close"] = live_data["price"]
-                last_b["high"] = max(last_b.get("high", 0), live_data["price"])
-                last_b["low"] = min(last_b.get("low", float('inf')), live_data["price"])
+        live_d, dt_str = live_data.get("date"), last_b.get("time_str") or time.strftime("%Y-%m-%d", time.gmtime(last_b["t"] + 25200))
+        if live_d and live_d == dt_str and live_data.get("price") is not None and live_data["price"] > 0:
+            p = float(live_data["price"])
+            if target_tf in ("15m", "1h"):
+                last_b["close"] = p; last_b["high"] = max(last_b.get("high", 0), p); last_b["low"] = min(last_b.get("low", float('inf')), p)
+            else:
+                for k in ("open", "high", "low", "volume"):
+                    if live_data.get(k) is not None: last_b[k] = live_data[k]
+                last_b["close"] = p; last_b["high"] = max(last_b.get("high", 0), p); last_b["low"] = min(last_b.get("low", float('inf')), p)
     # ------------------------------------------------
 
-    if target_tf == "1W":
+    if target_tf in ("15m", "1h"):
+        final_bars = [{"time": b["t"], "open": b["open"], "high": b["high"], "low": b["low"], "close": b["close"], "volume": b["volume"]} for b in raw_bars[-limit:]]
+    elif target_tf == "1W":
         weeks = {}
         for bar in raw_bars:
             dt = datetime.fromtimestamp(bar["t"], tz=TZ_VN)
@@ -2882,7 +3036,7 @@ html.chart-popout-mode .lite-chart-frame{
 .hmap-panel.collapsed>.panel-body{display:none!important}
 .lite-chart-frame{width:100%;height:720px;background:#fff;position:relative}
 .lite-chart-frame:focus,.lite-chart-frame:focus-visible{outline:none}
-#lite-chart{width:100%;height:540px}.lite-chart-frame table tr:last-child td:last-child{border-top:1px solid var(--border)}
+#lite-chart{width:100%;height:540px}
 #lite-rsi-chart{width:100%;height:176px;border-top:1px solid var(--border);display:none}
 #lite-macd-chart{width:100%;height:176px;border-top:1px solid var(--border);display:none;position:relative}
 #lite-chart.hide-tv-logo a[href*="tradingview"],#lite-chart.hide-tv-logo [class*="logo"],#lite-chart.hide-tv-logo [class*="attribution"],
@@ -2933,7 +3087,7 @@ html.chart-popout-mode .lite-chart-frame{
 .lite-chart-signal{position:absolute;top:29px;left:10px;z-index:3;display:none;align-items:center;gap:6px;line-height:1;background:rgba(255,255,255,.78);padding:4px 8px;border-radius:6px;pointer-events:none;transition:left .15s}
 .lite-chart-signal.on{display:flex}
 /* Khi sidebar nhóm ngành mở, dịch title/tín hiệu sang phải để không bị cột che mất */
-.lite-groups-sidebar.on+.lite-chart-title,
+.lite-groups-sidebar.on~.lite-chart-title,
 .lite-groups-sidebar.on~.lite-chart-signal{left:192px}
 /* Giá phóng to — đặt sát cạnh trên, canh giữa theo chiều ngang khung chart (kiểu "Magnified
    Market Price" của AmiBroker): dòng 1 là giá lớn, dòng 2 là biến động/khối lượng nhỏ hơn. */
@@ -3032,6 +3186,11 @@ body:not(.key-nav) .lg-sym-item.lg-follow:hover,
 .alert-toast{background:#fff;color:#111827;border:1px solid rgba(17,24,39,.12);border-radius:8px;box-shadow:0 12px 32px rgba(17,24,39,.18);padding:10px 12px;cursor:pointer}
 .alert-toast-title{font-size:12px;font-weight:800;margin-bottom:3px;color:#111827}
 .alert-toast-sub{font-size:11px;color:#4b5563}
+.lite-trade-sidebar{position:absolute;top:0;right:0;bottom:0;width:280px;background:#fff;border-left:1px solid var(--border);z-index:7;display:none;flex-direction:column;font-family:var(--font-mono);box-shadow:-2px 0 10px rgba(17,24,39,.06);overflow-y:auto;box-sizing:border-box;padding:8px 10px}
+.lite-trade-sidebar.on{display:flex}.lite-chart-frame.trade-sidebar-on #lite-chart,.lite-chart-frame.trade-sidebar-on #lite-rsi-chart,.lite-chart-frame.trade-sidebar-on #lite-macd-chart,.lite-chart-frame.trade-sidebar-on #lite-vietstock-iframe,.lite-chart-frame.trade-sidebar-on #lite-fireant-iframe{width:calc(100% - 280px)!important}.lite-chart-frame.trade-sidebar-on .chart-copy-btn{right:282px}.lite-tf-info-btn{height:24px;min-width:28px;border-radius:6px;border:1px solid var(--border);background:#f8fafc;color:var(--muted);font-family:var(--font-mono);font-size:10.5px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;padding:0;line-height:1}.lite-tf-info-btn.on{background:#eef3ff;border-color:var(--accent);color:var(--accent)}
+.ts-hdr{display:flex;flex-direction:column;gap:3px;padding-bottom:6px;border-bottom:1px solid var(--border)}.ts-hdr-row{display:flex;align-items:baseline;justify-content:space-between;gap:8px}.ts-name-wrap{flex:1;min-width:0;max-width:175px;overflow:hidden;white-space:nowrap}.ts-name{display:inline-block;font-size:12px;font-weight:700;color:var(--text);white-space:nowrap;line-height:1.2}.ts-price{font-size:16px;font-weight:800;white-space:nowrap}.ts-sub{font-size:11px;font-weight:600;color:#2563eb}.ts-chg{font-size:11.5px;font-weight:700;white-space:nowrap}.ts-sec{display:flex;flex-direction:column;gap:5px;padding:10px 0 8px;border-bottom:1px solid var(--border)}.ts-sec-title{font-size:10px;font-weight:800;color:var(--muted);letter-spacing:.05em;line-height:1;margin-bottom:2px}@keyframes tsScroll{0%,15%{transform:translateX(0)}65%,80%{transform:translateX(var(--ts-scroll,0px))}95%,100%{transform:translateX(0)}}.ts-name.scrolling{animation:tsScroll 7s ease-in-out infinite}
+.ts-tbl{width:100%;border-collapse:collapse;font-size:11px}.ts-tbl th{font-size:9.5px;color:var(--muted);font-weight:600;padding:2px 4px;text-align:center}.ts-tbl td{padding:3px 4px;text-align:right;white-space:nowrap}.ts-tbl td:nth-child(2),.ts-tbl td:nth-child(3){text-align:center;font-weight:700}
+.ts-green{color:var(--green)}.ts-red{color:var(--red)}.ts-yellow{color:#ca8a04}.ts-purple{color:#9333ea}.ts-cyan{color:#06b6d4}.ts-row{display:flex;align-items:center;justify-content:space-between;font-size:11px}.ts-split{font-size:10.5px}.ts-bar{height:6px;border-radius:3px;background:#e5e7eb;display:flex;overflow:hidden;margin:2px 0}.ts-bar-bu{background:var(--green);height:100%;transition:width .2s}.ts-bar-sd{background:var(--red);height:100%;transition:width .2s}.ts-chart-wrap{margin-top:2px;display:flex;flex-direction:column;align-items:center;position:relative}.ts-f-svg{width:100%;height:70px;overflow:visible}.ts-f-tip{position:absolute;z-index:20;display:none;padding:5px 8px;background:#fff;border:1px solid #cbd5e1;border-radius:6px;box-shadow:0 4px 12px rgba(0,0,0,.1);font-size:10px;line-height:1.4;pointer-events:none;white-space:nowrap;color:#1e293b}.ts-fund-grid{display:grid;grid-template-columns:1fr 1fr;gap:4px 18px;font-size:10px}.ts-fund-cell{display:flex;justify-content:space-between;color:var(--text-dim)}.ts-fund-cell b{color:var(--text)}
 .lite-draw-sep{width:1px;height:16px;background:var(--border);margin:0 2px}
 .lite-draw-color{width:24px;height:20px;padding:0;border:1px solid var(--border);border-radius:6px;background:none;cursor:pointer}
 .lite-draw-color::-webkit-color-swatch-wrapper{padding:2px}
@@ -3207,7 +3366,7 @@ body:not(.key-nav) .lg-sym-item.lg-follow:hover,
   .lite-chart-frame{height:auto!important;max-height:none!important;min-height:300px!important}
   .lite-groups-sidebar{width:150px}
   .lite-groups-sidebar.on~.lite-vietstock-iframe,.lite-groups-sidebar.on~.lite-fireant-iframe{left:150px;width:calc(100% - 150px)}
-  .lite-groups-sidebar.on+.lite-chart-title,
+  .lite-groups-sidebar.on~.lite-chart-title,
   .lite-groups-sidebar.on~.lite-chart-signal{left:162px}
   .lite-groups-sidebar.on~.lite-chart-bigprice{left:150px}
   .lite-chart-bigprice .bp-price{font-size:16px}
@@ -3522,9 +3681,12 @@ body:not(.key-nav) .lg-sym-item.lg-follow:hover,
         <button class="lite-draw-btn" id="lite-vietstock-toggle-btn" title="Mở chart Vietstock (thay cho chart tự vẽ) — bấm chữ CHART để quay lại chart tự vẽ" aria-label="Mở chart Vietstock">V</button>
         <button class="lite-draw-btn" id="lite-fireant-toggle-btn" title="Mở chart Fireant (thay cho chart tự vẽ) — bấm chữ CHART để quay lại chart tự vẽ" aria-label="Mở chart Fireant">F</button>
         <div class="lite-tf-tabs" id="lite-chart-tf">
+          <button class="lite-tf-btn" data-tf="15m">15m</button>
+          <button class="lite-tf-btn" data-tf="1h">1h</button>
           <button class="lite-tf-btn on" data-tf="1D">D</button>
           <button class="lite-tf-btn" data-tf="1W">W</button>
           <button class="lite-tf-btn" data-tf="1M">M</button>
+          <button class="lite-tf-info-btn" id="lite-trade-sidebar-btn" title="Thông tin giao dịch & Khối ngoại (Shift+3)" aria-label="Thông tin giao dịch & Khối ngoại (Shift+3)">i</button>
         </div>
         <div class="lite-indicators" id="lite-indicators">
           <div class="lite-ind-group" data-group="signalgrp">
@@ -3743,6 +3905,14 @@ body:not(.key-nav) .lg-sym-item.lg-follow:hover,
       <div class="lite-xhair-price" id="lite-xhair-price"></div>
       <div class="lite-xhair-time" id="lite-xhair-time"></div>
       <div class="lite-chart-empty" id="lite-chart-empty">Đang tải chart...</div>
+      <div class="lite-trade-sidebar" id="lite-trade-sidebar">
+        <div class="ts-hdr"><div class="ts-hdr-row"><div class="ts-name-wrap"><span class="ts-name" id="ts-name">---</span></div><span class="ts-price" id="ts-price">---</span></div><div class="ts-hdr-row"><span class="ts-sub" id="ts-sub">---</span><span class="ts-chg" id="ts-chg">---</span></div></div>
+        <div class="ts-sec"><div class="ts-sec-title">GIAO DỊCH</div><div class="ts-row"><span>Tham chiếu:</span><b id="ts-ref" class="ts-yellow">—</b></div><div class="ts-row"><span>Trần / Sàn:</span><span><b id="ts-ceil" class="ts-purple">—</b> / <b id="ts-floor" class="ts-cyan">—</b></span></div><div class="ts-row"><span>Mở cửa:</span><b id="ts-open">—</b></div><div class="ts-row"><span>Cao / Thấp:</span><span><b id="ts-high">—</b> / <b id="ts-low">—</b></span></div><div class="ts-row"><span>Khối lượng:</span><span id="ts-vol-pct">—</span></div><div class="ts-row"><span>Giá trị:</span><span id="ts-val-str" style="font-size:10px">—</span></div></div>
+        <div class="ts-sec"><div class="ts-sec-title">BƯỚC GIÁ</div><table class="ts-tbl"><thead><tr><th>KL Mua</th><th>Giá Mua</th><th>Giá Bán</th><th>KL Bán</th></tr></thead><tbody id="ts-depth-body"></tbody></table></div>
+        <div class="ts-sec"><div class="ts-sec-title">KHỚP CHỦ ĐỘNG</div><div class="ts-row"><span>Tổng KL:</span><b id="ts-vol-total">—</b></div><div class="ts-bar"><div class="ts-bar-bu" id="ts-bar-bu" style="width:50%"></div><div class="ts-bar-sd" id="ts-bar-sd" style="width:50%"></div></div><div class="ts-row ts-split"><span class="ts-green">Mua: <b id="ts-vol-bu">—</b></span><span class="ts-red">Bán: <b id="ts-vol-sd">—</b></span></div></div>
+        <div class="ts-sec"><div class="ts-sec-title">KHỐI NGOẠI</div><div class="ts-row ts-split"><span>Mua: <b id="ts-f-buy" class="ts-green">—</b></span><span>Bán: <b id="ts-f-sell" class="ts-red">—</b></span><span>Ròng: <b id="ts-f-net">—</b></span></div><div class="ts-chart-wrap"><svg id="ts-f-chart" viewBox="0 0 250 70" class="ts-f-svg"></svg><div class="ts-f-tip" id="ts-f-tip"></div></div></div>
+        <div class="ts-sec" id="ts-sec-fund"><div class="ts-sec-title">CƠ BẢN</div><div class="ts-fund-grid"><div class="ts-fund-cell"><span>P/E:</span><b id="ts-f-pe">—</b></div><div class="ts-fund-cell"><span>P/B:</span><b id="ts-f-pb">—</b></div><div class="ts-fund-cell"><span>ROA:</span><b id="ts-f-roa">—</b></div><div class="ts-fund-cell"><span>ROE:</span><b id="ts-f-roe">—</b></div><div class="ts-fund-cell"><span>EPS:</span><b id="ts-f-eps">—</b></div><div class="ts-fund-cell"><span>Beta:</span><b id="ts-f-beta">—</b></div><div class="ts-fund-cell"><span>Float:</span><b id="ts-f-ff">—</b></div><div class="ts-fund-cell"><span>Sở hữu NN:</span><b id="ts-f-fo">—</b></div><div class="ts-fund-cell"><span>Vốn hóa:</span><b id="ts-f-cap">—</b></div><div class="ts-fund-cell"><span>Biên LN ròng:</span><b id="ts-f-nm">—</b></div></div></div>
+      </div>
     </div>
   </div>
 
@@ -4066,6 +4236,7 @@ const DOM={
   footer:$('footer-txt'),
   lgToggleBtn:$('lite-groups-toggle-btn'),lgSidebar:$('lite-groups-sidebar'),
   lgList:$('lite-groups-list'),
+  tsToggleBtn:$('lite-trade-sidebar-btn'),tsSidebar:$('lite-trade-sidebar'),
 };
 const IS_MOBILE=()=>window.innerWidth<=768||(window.innerHeight<=550&&window.innerWidth>window.innerHeight);
 const IS_LANDSCAPE=()=>window.innerWidth>window.innerHeight;
@@ -4416,7 +4587,7 @@ function initLiteChart(){
   const chartOpts={
     layout:{background:{type:'solid',color:'#fff'},textColor:'#111827'},
     grid:{vertLines:{color:'#eef2f7'},horzLines:{color:'#eef2f7'}},
-    timeScale:{borderColor:'#dde3ee',rightOffset:LITE_RIGHT_OFFSET,shiftVisibleRangeOnNewBar:false},
+    timeScale:{borderColor:'#dde3ee',rightOffset:LITE_RIGHT_OFFSET,shiftVisibleRangeOnNewBar:false,timeVisible:true},
     crosshair:{
       mode:LightweightCharts.CrosshairMode.Normal,
       vertLine:{visible:false,labelVisible:false},
@@ -4587,16 +4758,16 @@ function fmtLiteNum(v){
   return Number.isFinite(v)?Number(v).toFixed(2):'--';
 }
 function fmtLiteDate(t){
-  if(typeof t==='number'){
-    const d=new Date(t*1000);
-    return `${String(d.getDate()).padStart(2,'0')}/${String(d.getMonth()+1).padStart(2,'0')}/${d.getFullYear()} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+  if(typeof t==='number'||/^\d{10,}$/.test(String(t))){
+    const d=new Date(Number(t)*1000);
+    return `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')} ${String(d.getDate()).padStart(2,'0')}/${String(d.getMonth()+1).padStart(2,'0')}`;
   }
   const p=liteTimeKey(t).split('-');
   return p.length===3?`${p[2]}/${p[1]}/${p[0]}`:(liteTimeKey(t)||'--');
 }
 function _liteTitleSegments(bar){
   if(!bar)return [];
-  const tf=(_liteTf||'D').replace(/^1/,'');
+  const tf=(_liteTf||'D').replace(/^1(?=[DWM])/i,'');
   const pct=Number.isFinite(bar.pct)?bar.pct:0;
   const sign=pct>0?'+':'';
   const up=Number.isFinite(bar.close)&&Number.isFinite(bar.open)?bar.close>=bar.open:pct>=0;
@@ -4627,7 +4798,7 @@ async function _liteFetchVolForecast(sym){
   }catch(e){
     if(reqId===_liteVolForecastReqId&&sym===_liteSymbol)_liteVolForecast=null;
   }
-  if(reqId===_liteVolForecastReqId&&sym===_liteSymbol&&(!_liteHoverBar||!_liteData.length||liteTimeKey(_liteHoverBar.time)===liteTimeKey(_liteData[_liteData.length-1].time)))updateLiteBigPrice(_liteData[_liteData.length-1]);
+  if(reqId===_liteVolForecastReqId&&sym===_liteSymbol){if(!_liteHoverBar||!_liteData.length||liteTimeKey(_liteHoverBar.time)===liteTimeKey(_liteData[_liteData.length-1].time))updateLiteBigPrice(_liteData[_liteData.length-1]);if(DOM.tsSidebar?.classList.contains('on'))_updateTradeSidebar(window._lastHmapData?.[sym]);}
 }
 function updateLiteBigPrice(bar){
   const el=DOM.liteChartBigPrice;
@@ -4674,6 +4845,12 @@ function _liteBindSymInput(el){
 }
 function _liteFutureTimes(lastTimeStr,n,tf){
   const out=[];
+  if(typeof lastTimeStr==='number'||(typeof lastTimeStr==='string'&&!lastTimeStr.includes('-'))){
+    const stepSec=(tf==='15m'||tf==='15')?900:3600;
+    let t=Number(lastTimeStr);
+    for(let i=0;i<n;i++){t+=stepSec;out.push(t);}
+    return out;
+  }
   let stepDays = 1;
   if(tf==='1W'||tf==='W') stepDays=7;
   else if(tf==='1M'||tf==='M') stepDays=30;
@@ -4733,7 +4910,7 @@ function updateLiteTitle(bar){
   if(!t.querySelector('.lct-sym')){
     t.innerHTML=`<span class="lct-sym" style="color:#111827;pointer-events:auto" onclick="_liteToggleSymStats()"></span><span class="lct-tf" style="color:#111827"></span><span class="lct-time" style="color:#111827"></span><span style="color:#111827"> |</span><span class="lct-open"><span style="color:#111827"> O:</span><span class="lct-val-o"></span></span><span class="lct-hl"><span style="color:#111827"> H:</span><span class="lct-val-h"></span><span style="color:#111827"> L:</span><span class="lct-val-l"></span></span><span style="color:#111827"> C:</span><span class="lct-val-c"></span><span style="color:#111827"> (</span><span class="lct-val-pct"></span><span style="color:#111827">)</span><span class="lct-val-rs"></span>`;
   }
-  const tf=(_liteTf||'D').replace(/^1/,''), pct=Number.isFinite(bar.pct)?bar.pct:0;
+  const tf=(_liteTf||'D').replace(/^1(?=[DWM])/i,''), pct=Number.isFinite(bar.pct)?bar.pct:0;
   const col=(Number.isFinite(bar.close)&&Number.isFinite(bar.open)?bar.close>=bar.open:pct>=0)?LITE_CANDLE_UP_COLOR:LITE_CANDLE_DOWN_COLOR;
   t.querySelector('.lct-sym').textContent=_liteSymbol; t.querySelector('.lct-tf').textContent=` [${tf}] `; t.querySelector('.lct-time').textContent=fmtLiteDate(bar.time);
   const upd=(cls,val)=>{const e=t.querySelector(cls); if(e){e.textContent=val; e.style.color=col;}};
@@ -4769,7 +4946,7 @@ function _liteApplyBuySignal(sigOverride){
   if(!_liteCandle||!_liteData.length)return;
   if(sigOverride!==undefined)_liteCurrentSignal=sigOverride;
   const isDead=_liteCurrentSignal&&_liteCurrentSignal.state==='DEAD';
-  const sig=(_liteChecked('signalgrp_on')&&_liteChecked('signal')&&!isDead)?_liteCurrentSignal:null;
+  const sig=(_liteChecked('signalgrp_on')&&_liteChecked('signal')&&!isDead&&_liteTf!=='15m'&&_liteTf!=='1h')?_liteCurrentSignal:null;
   if(sig){
     let arrowColor='#9333ea';
     if(DOM.liteChartSignal){
@@ -5073,11 +5250,11 @@ function _liteTextBoxMetrics(d){
   _liteDrawCtx.restore();
   return{pad,lh,size,family,lines,width:maxW+pad*2,height:lines.length*lh+pad*2};
 }
-function _liteDrawStoreKey(){return LITE_DRAW_KEY+':'+_liteSymbol;}
+function _liteDrawStoreKey(){const tf=(_liteTf||'1D').toLowerCase();return LITE_DRAW_KEY+':'+_liteSymbol+((tf==='15m'||tf==='1h')?(':'+tf):'');}
 function loadLiteDrawings(){
   try{
-    let raw=localStorage.getItem(_liteDrawStoreKey());
-    if(!raw){
+    const tf=(_liteTf||'1D').toLowerCase(),isSub=(tf==='15m'||tf==='1h');let raw=localStorage.getItem(_liteDrawStoreKey());
+    if(!raw&&!isSub){
       raw=localStorage.getItem(LITE_DRAW_KEY+':'+_liteSymbol+':'+_liteTf)
         ||localStorage.getItem(LITE_DRAW_KEY+':'+_liteSymbol+':1D')
         ||localStorage.getItem(LITE_DRAW_KEY+':'+_liteSymbol+':D');
@@ -5121,25 +5298,26 @@ function resizeLiteDrawCanvas(){
   _liteDrawCtx=DOM.liteDrawCanvas.getContext('2d');
   _liteDrawCtx.setTransform(dpr,0,0,dpr,0,0);
 }
+const _barMs=b=>b?(typeof b.time==='number'?b.time*1000:new Date(liteTimeKey(b.time)+'T00:00:00Z').getTime()):0;
 function _litePtWithTime(l,p){
   if(l===null||l===undefined||!Number.isFinite(l))return{l:0,p:p||0,ts:null};
   let ts=null,futureOffset=null,futureTf=null;
   if(_liteData&&_liteData.length){
     const lastIdx=_liteData.length-1;
     if(_liteData.length===1){
-      ts=new Date(liteTimeKey(_liteData[0].time)+'T00:00:00Z').getTime();
+      ts=_barMs(_liteData[0]);
     }else if(l<=0){
-      const t0=new Date(liteTimeKey(_liteData[0].time)+'T00:00:00Z').getTime(),t1=new Date(liteTimeKey(_liteData[1].time)+'T00:00:00Z').getTime();
+      const t0=_barMs(_liteData[0]),t1=_barMs(_liteData[1]);
       ts=t0+l*(t1-t0);
     }else if(l>lastIdx+0.4){
       futureOffset=l-lastIdx;futureTf=_liteTf;
-      const tLast=new Date(liteTimeKey(_liteData[lastIdx].time)+'T00:00:00Z').getTime(),tPrev=new Date(liteTimeKey(_liteData[lastIdx-1].time)+'T00:00:00Z').getTime();
+      const tLast=_barMs(_liteData[lastIdx]),tPrev=_barMs(_liteData[lastIdx-1]);
       ts=tLast+(l-lastIdx)*(tLast-tPrev);
     }else if(l>=lastIdx-0.4){
-      ts=new Date(liteTimeKey(_liteData[lastIdx].time)+'T00:00:00Z').getTime();
+      ts=_barMs(_liteData[lastIdx]);
     }else{
       const b=Math.floor(l),f=l-b;
-      const t1=new Date(liteTimeKey(_liteData[b].time)+'T00:00:00Z').getTime(),t2=new Date(liteTimeKey(_liteData[b+1].time)+'T00:00:00Z').getTime();
+      const t1=_barMs(_liteData[b]),t2=_barMs(_liteData[b+1]);
       ts=t1+f*(t2-t1);
     }
   }
@@ -5154,14 +5332,14 @@ function _litePtLogical(pt){
   const targetTs=pt.ts;
   if(!targetTs)return pt.l;
   if(lastIdx===0)return 0;
-  const t0=new Date(liteTimeKey(_liteData[0].time)+'T00:00:00Z').getTime();
-  if(targetTs<=t0)return (targetTs-t0)/(new Date(liteTimeKey(_liteData[1].time)+'T00:00:00Z').getTime()-t0);
-  const tLast=new Date(liteTimeKey(_liteData[lastIdx].time)+'T00:00:00Z').getTime();
-  if(targetTs>=tLast)return lastIdx+(targetTs-tLast)/(tLast-new Date(liteTimeKey(_liteData[lastIdx-1].time)+'T00:00:00Z').getTime());
+  const t0=_barMs(_liteData[0]);
+  if(targetTs<=t0)return (targetTs-t0)/(_barMs(_liteData[1])-t0);
+  const tLast=_barMs(_liteData[lastIdx]);
+  if(targetTs>=tLast)return lastIdx+(targetTs-tLast)/(tLast-_barMs(_liteData[lastIdx-1]));
 
   const tf=(_liteTf||'1D').toUpperCase(),targetDate=new Date(targetTs),tY=targetDate.getUTCFullYear(),tM=targetDate.getUTCMonth();
   if(tf==='1M'||tf==='M'||tf==='MONTH'||tf==='MONTHLY'){
-    for(let i=0;i<_liteData.length;i++){const d=new Date(liteTimeKey(_liteData[i].time)+'T00:00:00Z');if(d.getUTCFullYear()===tY&&d.getUTCMonth()===tM)return i;}
+    for(let i=0;i<_liteData.length;i++){const d=new Date(_barMs(_liteData[i]));if(d.getUTCFullYear()===tY&&d.getUTCMonth()===tM)return i;}
   }
   const isSubW=(tf==='1W'||tf==='W')&&(pt.origTf==='1M'||targetDate.getUTCDate()===1);
   const isSubD=(tf==='1D'||tf==='D')&&(pt.origTf==='1M'||pt.origTf==='1W'||targetDate.getUTCDate()===1||targetDate.getUTCDay()===1);
@@ -5169,7 +5347,7 @@ function _litePtLogical(pt){
     const matchFn=(tf==='1W'||tf==='W'||pt.origTf==='1M'||targetDate.getUTCDate()===1)?d=>(d.getUTCFullYear()===tY&&d.getUTCMonth()===tM):d=>Math.abs(targetTs-d.getTime())<4.0*86400000;
     let bestIdx=null,minDist=Infinity;
     for(let i=0;i<_liteData.length;i++){
-      const bar=_liteData[i],d=new Date(liteTimeKey(bar.time)+'T00:00:00Z');
+      const bar=_liteData[i],d=new Date(_barMs(bar));
       if(!matchFn(d))continue;
       const p=pt.p||0,dist=Math.min(Math.abs((bar.high||p)-p),Math.abs((bar.low||p)-p),Math.abs((bar.close||p)-p));
       if(dist<minDist){minDist=dist;bestIdx=i;}
@@ -5177,12 +5355,12 @@ function _litePtLogical(pt){
     if(bestIdx!==null)return bestIdx;
   }
   if(tf==='1W'||tf==='W'){
-    for(let i=0;i<_liteData.length;i++){if(Math.abs(targetTs-new Date(liteTimeKey(_liteData[i].time)+'T00:00:00Z').getTime())<4.0*86400000)return i;}
+    for(let i=0;i<_liteData.length;i++){if(Math.abs(targetTs-_barMs(_liteData[i]))<4.0*86400000)return i;}
   }
-  const idx=_liteData.findIndex(b=>new Date(liteTimeKey(b.time)+'T00:00:00Z').getTime()>=targetTs);
+  const idx=_liteData.findIndex(b=>_barMs(b)>=targetTs);
   if(idx===0)return 0;
   if(idx>0){
-    const t1=new Date(liteTimeKey(_liteData[idx-1].time)+'T00:00:00Z').getTime(),t2=new Date(liteTimeKey(_liteData[idx].time)+'T00:00:00Z').getTime();
+    const t1=_barMs(_liteData[idx-1]),t2=_barMs(_liteData[idx]);
     return (idx-1)+(targetTs-t1)/(t2-t1);
   }
   return pt.l;
@@ -6717,9 +6895,9 @@ function _liteTryDesktopTfShortcut(e){
     DOM.liteChartFrame?.focus();
     return true;
   }
-  
-  const tfMap={d:'1D',w:'1W',e:'1M'};
-  const tf=tfMap[key];
+  if(key==='#'||key==='3'||e.code==='Digit3'||e.code==='Numpad3'){e.preventDefault();e.stopPropagation();_toggleTradeSidebar();DOM.liteChartFrame?.focus();return true;}
+  const tfMap={d:'1D',w:'1W',e:'1M','!':'15m','@':'1h','1':'15m','2':'1h',Digit1:'15m',Digit2:'1h'};
+  const tf=tfMap[key]||tfMap[e.code];
   if(!tf)return false;
   e.preventDefault();
   e.stopPropagation();
@@ -6909,7 +7087,7 @@ function _liteApplyChartPayload(j,s,skipPopoutSync){
   if(DOM.liteAlertSymbol)DOM.liteAlertSymbol.value=_liteSymbol;
   _liteRsScore=(!j.is_global&&j.rs!=null&&Number.isFinite(Number(j.rs)))?Number(j.rs):null;
   const rawCandles=j.candles||[];
-  if(!j.is_global&&rawCandles.length){const le=_getLiveEntry(s),lp=(window._mainHmapKeys?.has(s)?le?.price:window._lastKnownPrice?.[s]); if(lp){const L=rawCandles[rawCandles.length-1],lt=liteTimeKey(Array.isArray(L)?L[0]:L.time); if(le?.date&&lt.startsWith(le.date)){Array.isArray(L)?(L[4]=lp):(L.close=lp);}}}
+  if(!j.is_global&&rawCandles.length){const le=_getLiveEntry(s),lp=le?.price; if(lp){const L=rawCandles[rawCandles.length-1],rawT=Array.isArray(L)?L[0]:L.time,isToday=typeof rawT==='number'?(new Date(rawT*1000).toLocaleDateString('sv')===le?.date):(le?.date&&liteTimeKey(rawT).startsWith(le.date)); if(isToday){Array.isArray(L)?(L[4]=lp):(L.close=lp);}}}
   _liteData=new Array(rawCandles.length);
   for(let i=0;i<rawCandles.length;i++){
     const raw=rawCandles[i];
@@ -6939,14 +7117,15 @@ function _liteApplyChartPayload(j,s,skipPopoutSync){
   const curSig=_getSig(s)||j.signal||null;
   _liteCurrentSignal=curSig&&curSig.state!=='DEAD'?curSig:null;
   _liteApplyBuySignal(_liteCurrentSignal);
-  loadLiteDrawings();resizeLiteDrawCanvas();
+  window._liteChartCurrentSymbol=s;loadLiteDrawings();resizeLiteDrawCanvas();if(DOM.tsSidebar?.classList.contains('on'))_updateTradeSidebar(window._lastHmapData?.[s]);
 }
 
 async function loadLiteChart(sym='FPT',retry=LITE_CHART_RETRY_MAX,skipPopoutSync=false){
   const s=(sym||'FPT').toUpperCase().trim(),reqId=++_liteReqId;
-  if(window._lastLiteSymbol!==s){window._lastKnownPrice={}; window._lastLiteSymbol=s;}
+  if(window._lastLiteSymbol!==s){window._lastLiteSymbol=s; window._liteChartCurrentSymbol=null;}
   _liteSymbol=s;
   _updateVietstockIframeIfActive(s);
+  if(typeof _updateTradeSidebar==='function')_updateTradeSidebar(window._lastHmapData?.[s]);
   if(!DOM.liteChart)return;
   initLiteChart();
   if(DOM.liteChartTitle&&!window.LightweightCharts)DOM.liteChartTitle.textContent='Thiếu thư viện chart';
@@ -7018,6 +7197,31 @@ async function loadLiteChart(sym='FPT',retry=LITE_CHART_RETRY_MAX,skipPopoutSync
   }
 }
 // AUTO-REFRESH CHART — chỉ vá cây nến cuối (series.update(), không setData() lại toàn bộ) nên không nháy màn hình/mất zoom/pan.
+function _liteSyncLive(entry){
+  if(!_liteChart||!_liteCandle||!_liteData.length||_liteChartLoading||_liteLoadingMore)return;
+  if(_liteDrawTool!=='cursor')return;
+  const sym=_liteSymbol,tf=_liteTf;
+  const le=entry||_getLiveEntry(sym);
+  if(!le||!le.price||!window._mainHmapKeys?.has(sym))return;
+  const last=_liteData[_liteData.length-1];
+  const d=new Date(),ts=le.date||(d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'));
+  const isToday=typeof last.time==='number'?(new Date(last.time*1000).toLocaleDateString('sv')===ts):liteTimeKey(last.time).startsWith(ts);
+  if(isToday){
+    last.close=le.price;if(tf==='1D'&&le.open)last.open=le.open;last.high=Math.max(last.high,le.price);last.low=Math.min(last.low,le.price);
+    const pBar=_liteData.length>1?_liteData[_liteData.length-2]:null;last.pct=pBar&&pBar.close?((last.close-pBar.close)/pBar.close*100):(le.pct!=null?le.pct:last.pct);
+    _liteCandle.update(last);
+    if(tf==='1D'&&_liteVolumeData&&_liteVolumeData.length&&liteTimeKey(_liteVolumeData[_liteVolumeData.length-1].time).startsWith(ts)){
+      const lastVol=_liteVolumeData[_liteVolumeData.length-1];
+      if(le.volume)lastVol.value=le.volume;
+      lastVol.color=_liteVolColorFor(lastVol,_liteChecked('signalgrp_on')&&_liteChecked('volcolor'));
+      _liteVolume.update(lastVol);
+    }
+  }
+  if(!_liteHoverBar||liteTimeKey(_liteHoverBar.time)===liteTimeKey(_liteData[_liteData.length-1].time)){
+    updateLiteTitle(_liteData[_liteData.length-1]);updateLiteBigPrice(_liteData[_liteData.length-1]);
+  }
+  _liteUpdateCompareLive();
+}
 const LITE_CHART_AUTOREFRESH_SEC=5;
 let _liteQuietRefreshing=false;
 async function _liteQuietRefreshChart(){
@@ -7029,31 +7233,7 @@ async function _liteQuietRefreshChart(){
   const sym=_liteSymbol,tf=_liteTf;
   _liteQuietRefreshing=true;
   try{
-    const liveEntry=_getLiveEntry(sym);
-    if(tf==='1D'&&liveEntry&&liveEntry.price&&_liteData.length&&window._mainHmapKeys?.has(sym)){
-      const last=_liteData[_liteData.length-1];
-      const d=new Date(),ts=liveEntry.date||(d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'));
-      if(ts&&liteTimeKey(last.time).startsWith(ts)){
-        last.close=liveEntry.price;
-        if(liveEntry.open)last.open=liveEntry.open;
-        if(liveEntry.high)last.high=Math.max(last.high,liveEntry.price);
-        if(liveEntry.low)last.low=Math.min(last.low,liveEntry.price);
-        _liteCandle.update(last);
-      }
-      if(_liteVolumeData&&_liteVolumeData.length){
-        const lastVol=_liteVolumeData[_liteVolumeData.length-1];
-        if(liveEntry.volume)lastVol.value=liveEntry.volume;
-        lastVol.color=_liteVolColorFor(lastVol,_liteChecked('signalgrp_on')&&_liteChecked('volcolor'));
-        _liteVolume.update(lastVol);
-      }
-      if(!_liteHoverBar||liteTimeKey(_liteHoverBar.time)===liteTimeKey(_liteData[_liteData.length-1].time)){
-        updateLiteTitle(_liteData[_liteData.length-1]);
-        updateLiteBigPrice(_liteData[_liteData.length-1]);
-      }
-      _liteUpdateCompareLive();
-    }
-    const curSig=_getSig(sym);
-    if(curSig)_liteApplyBuySignal(curSig.state!=='DEAD'?curSig:null);
+    const curSig=_getSig(sym);if(curSig)_liteApplyBuySignal(curSig.state!=='DEAD'?curSig:null);
 
     const r=await fetch('/api/lightweight_chart/'+encodeURIComponent(sym)+'?tf='+encodeURIComponent(tf)+'&limit=10&nocache=1');
     if(!r.ok)return;
@@ -7061,17 +7241,18 @@ async function _liteQuietRefreshChart(){
     if(sym!==_liteSymbol||tf!==_liteTf||!j.candles||!j.candles.length)return;
     _liteRsScore=(!j.is_global&&j.rs!=null&&Number.isFinite(Number(j.rs)))?Number(j.rs):null;
     const rawBar=j.candles[j.candles.length-1];
-    (window._lastKnownPrice ??= {})[sym] = rawBar.close;
     if(j.is_global&&(tf==='1D'||!tf)){const oldP=window._lastHmapData?.[sym]?.price||0;(window._lastHmapData??={})[sym]={price:rawBar.close,pct:rawBar.pct};_patchHeatmapCell(sym,rawBar.close,rawBar.pct,0,oldP);}
     const key=liteTimeKey(rawBar.time);
     const rawVol=(j.volume||[]).find(v=>liteTimeKey(v.time)===key);
-    if(tf==='1D'&&liveEntry&&liveEntry.price&&window._mainHmapKeys?.has(sym)){
-      if(liveEntry.date&&key.startsWith(liveEntry.date)){
+    const liveEntry=_getLiveEntry(sym);
+    if(liveEntry&&liveEntry.price&&window._mainHmapKeys?.has(sym)){
+      const isBarToday=typeof rawBar.time==='number'?(new Date(rawBar.time*1000).toLocaleDateString('sv')===liveEntry.date):(liveEntry.date&&key.startsWith(liveEntry.date));
+      if(isBarToday){
         rawBar.close=liveEntry.price;
-        if(liveEntry.open)rawBar.open=liveEntry.open;
-        if(liveEntry.high)rawBar.high=Math.max(rawBar.high,liveEntry.price);
-        if(liveEntry.low)rawBar.low=Math.min(rawBar.low,liveEntry.price);
-        if(rawVol&&liveEntry.volume)rawVol.value=liveEntry.volume;
+        if(tf==='1D'&&liveEntry.open)rawBar.open=liveEntry.open;
+        rawBar.high=Math.max(rawBar.high,liveEntry.price);
+        rawBar.low=Math.min(rawBar.low,liveEntry.price);
+        if(tf==='1D'&&rawVol&&liveEntry.volume)rawVol.value=liveEntry.volume;
       }
     }
     const isNewBar=!_liteDataByTime.has(key);
@@ -7127,11 +7308,11 @@ async function _liteFetchMoreHistory(){
     rawNew.forEach((b,i)=>{b.pct=i>0?((b.close-rawNew[i-1].close)/rawNew[i-1].close*100):0;});
     const prevLen=_liteData.length,cMap=new Map();
     [...rawNew,..._liteData].forEach(b=>{if(b&&b.time)cMap.set(tf==='1M'?liteTimeKey(b.time).substring(0,7):liteTimeKey(b.time),b);});
-    _liteData=Array.from(cMap.values()).sort((a,b)=>liteTimeKey(a.time).localeCompare(liteTimeKey(b.time)));
+    _liteData=Array.from(cMap.values()).sort((a,b)=>_barMs(a)-_barMs(b));
     _liteDataByTime=new Map(_liteData.map(b=>[liteTimeKey(b.time),b]));
     const vMap=new Map();
     [...(j.volume||[]),..._liteVolumeData].forEach(v=>{if(v&&v.time)vMap.set(tf==='1M'?liteTimeKey(v.time).substring(0,7):liteTimeKey(v.time),v);});
-    _liteVolumeData=Array.from(vMap.values()).sort((a,b)=>liteTimeKey(a.time).localeCompare(liteTimeKey(b.time)));
+    _liteVolumeData=Array.from(vMap.values()).sort((a,b)=>_barMs(a)-_barMs(b));
     if(j.history_signals&&j.history_signals.length)_liteHistorySignals=Array.from(new Set([...j.history_signals,..._liteHistorySignals]));
     _liteOldestDate=_liteData.length?liteTimeKey(_liteData[0].time):null;
     const prevRange=_liteChart.timeScale().getVisibleLogicalRange();
@@ -7240,6 +7421,7 @@ function bindLiteChartControls(){
     if(_liteTryOpenSearchOnKey(e))e.stopPropagation();
   });
   document.addEventListener('keydown',e=>{
+    if(_liteTryDesktopTfShortcut(e))return;
     if((!_isChartPopoutWindow&&!_litePointerInside)||_liteTextEditPos)return;
     const tag=(document.activeElement?.tagName||'').toLowerCase();
     if(tag==='input'||tag==='textarea')return;
@@ -7252,7 +7434,6 @@ function bindLiteChartControls(){
       }
       return;
     }
-    if(_liteTryDesktopTfShortcut(e))return;
     _liteTryOpenSearchOnKey(e);
   });
   const _liteApplyChartSearch=_liteBindSymInput(DOM.liteChartSearch);
@@ -7436,7 +7617,7 @@ function _patchHeatmapCell(sym,price,pct,totalVal,prevPrice){
 
   document.querySelectorAll(`.lg-sym-item[data-sym="${sym}"]`).forEach(item=>{
     const pEl=item.querySelector('.lg-sym-price'),pctEl=item.querySelector('.lg-sym-pct');
-    const color=pct>0?'var(--green)':pct<0?'var(--red)':'#b45309';
+    const color=pct>0?'var(--green)':pct<0?'var(--red)':'#ca8a04';
     const gName=item.closest('.lg-group')?.dataset.group||'';
     if(pEl&&!gName.includes('STRENGTH')&&!gName.includes('SỨC MẠNH'))pEl.textContent=fmtP(price);
     if(pctEl){
@@ -8339,7 +8520,7 @@ function renderIndices(res){
   const html=maps.map(m=>{
     const data=res.value[m.k]; if(!data||!data.closes||!data.closes.length)return'';
     const score=data.score, ref=data.ref, change=score-ref, pct=(change/ref)*100, sign=change>0?'+':'', color=change>0?'#0e9f6e':(change<0?'#e02424':'#e1b12c');
-    const isClk = (m.k==='VNINDEX' || m.k==='VN30');
+    const isClk = true;
     const cStr = isClk ? 'cursor:pointer' : '';
     const oClk = isClk ? `onclick="_hmapDesktopClick('${m.k}')"` : '';
     const oDbl = isClk ? `ondblclick="if(_hmapClickTimer)clearTimeout(_hmapClickTimer);_jumpLiteChart('${m.k}');openChart('${m.k}')"` : '';
@@ -8714,7 +8895,7 @@ DOM.hmapToggle.addEventListener('click',e=>{
 DOM.liteChartToggle.addEventListener('click',e=>{
   if(_isChartPopoutWindow)return;
   // Control trong thanh công cụ vẫn bấm bình thường khi thẻ mở (#lite-fav-btn phải nằm trong loại trừ).
-  if(e.target.closest('.lite-chart-search-wrap,.lite-tf-tabs,.lite-indicators,.lite-draw-toolbar,#lite-fav-btn,#lite-groups-toggle-btn,#lite-vietstock-toggle-btn,#lite-fireant-toggle-btn,.panel-title'))return;
+  if(e.target.closest('.lite-chart-search-wrap,.lite-tf-tabs,.lite-indicators,.lite-draw-toolbar,#lite-fav-btn,#lite-groups-toggle-btn,#lite-trade-sidebar-btn,#lite-vietstock-toggle-btn,#lite-fireant-toggle-btn,.panel-title'))return;
   const collapsed=DOM.liteChartPanel.classList.toggle('collapsed');
   _isChartPanelOpen=!collapsed;
   if(_isChartPanelOpen){
@@ -8853,6 +9034,7 @@ async function fetchHmap(retryCount=0){
     }else{
       _pendingHmapData=null;
       renderHeatmap(newData);
+      if(DOM.tsSidebar?.classList.contains('on'))_updateTradeSidebar(newData[_liteSymbol]);if(typeof _liteSyncLive==='function')_liteSyncLive(newData[_liteSymbol]);
 
       // Chỉ render Treemap khi tab đó đang active và sau ít nhất 120s để tiết kiệm CPU tối đa
       const activeTab = DOM.triTabs?.querySelector('.tri-tab.on')?.dataset.tab;
@@ -9370,7 +9552,7 @@ function _symDisplayFields(sym,data){
   const pct=entry&&typeof entry.pct==='number'?entry.pct:null;
   const price=entry&&typeof entry.price==='number'?fmtP(entry.price):'—';
   const pctStr=pct!==null?(pct>=0?'+':'')+pct.toFixed(1)+'%':'—';
-  const color=pct===null?'var(--muted)':pct>0?'var(--green)':pct<0?'var(--red)':'#b45309';
+  const color=pct===null?'var(--muted)':pct>0?'var(--green)':pct<0?'var(--red)':'#ca8a04';
   return{pct,price,pctStr,color};
 }
 // Bù giá on-demand cho mã lẻ hiển thị trên sidebar nhưng không có trong window._lastHmapData (mã
@@ -9580,6 +9762,82 @@ DOM.lgToggleBtn?.addEventListener('click',e=>{
     _lgRenderList();
   }
 });
+const _foreignHistCache=new Map();
+const _fmtT=v=>{if(!v||!isFinite(v))return '0T';const t=v/1e9;return (Math.abs(t)>=10?t.toFixed(1):t.toFixed(2))+'T';};
+const _isIdx=s=>/^(VNINDEX|VN30|HNX|HNX30|UPCOM|VN100|VNMID|VNSML|VNALL|VNX50|VNFIN|VNFINLEAD|VNREAL|GOLD|BTC|DJI)$/i.test(s)||s.includes('INDEX');
+function _renderForeign10dChart(sym,rows,liveNet,dDate){
+  const svg=$('ts-f-chart');if(!svg)return;
+  const isIdx=_isIdx(sym),list=(rows||[]).filter(r=>r.date),lastD=list.length?list[list.length-1].date.slice(0,10):'',curD=dDate?String(dDate).slice(0,10):'',m=new Map(list.map(r=>[r.date.slice(0,10),+r.netVal||0]));
+  if(!isIdx&&list.length&&curD&&curD>=lastD&&liveNet!=null)m.set(curD,liveNet);const data=[...m].slice(-10).map(([d,v])=>({d,v}));
+  if(!data.length){svg.innerHTML='';return;}
+  const maxA=Math.max(...data.map(d=>Math.abs(d.v)),1),mid=35,maxH=30,tip=$('ts-f-tip');
+  svg.innerHTML=`<rect id="ts-f-band" y="2" width="20" height="66" fill="rgba(148,163,184,0.18)" rx="3" opacity="0"/><line x1="0" y1="${mid}" x2="250" y2="${mid}" stroke="#dde3ee" stroke-width="1"/>`+data.map((it,i)=>{const x=4+i*24,h=Math.min(maxH,Math.max(2,Math.round(Math.abs(it.v)/maxA*maxH))),y=it.v>=0?(mid-h):mid,c=it.v>0?'var(--green)':it.v<0?'var(--red)':'#94a3b8';return `<rect x="${x}" y="${y}" width="16" height="${h}" rx="2" fill="${c}"/>`;}).join('');
+  svg.onmousemove=e=>{const r=svg.getBoundingClientRect(),i=Math.max(0,Math.min(data.length-1,Math.floor((e.clientX-r.left)*(250/r.width)/24))),it=data[i];if(!it||!tip)return;const dp=(it.d||'').split('-').reverse().join('/'),vT=(it.v/1e9).toFixed(2)+' tỷ',b=$('ts-f-band');tip.innerHTML=`<div>Ngày: <b>${dp}</b></div><div>Giá trị ròng: <b style="color:${it.v>=0?'var(--green)':'var(--red)'}">${(it.v>0?'+':'')+vT}</b></div>`;tip.style.display='block';tip.style.top='2px';if(i<=4){tip.style.left=(4+i*24+26)+'px';tip.style.right='auto';}else{tip.style.right=(250-(4+i*24)+10)+'px';tip.style.left='auto';}if(b){b.setAttribute('x',4+i*24-2);b.setAttribute('opacity','1');}};
+  svg.onmouseleave=()=>{if(tip)tip.style.display='none';const b=$('ts-f-band');if(b)b.setAttribute('opacity','0');};
+}
+function _updateStockFund(sym){
+  const c=(window._stockFundCache??={})[sym],setR=r=>{
+    $('ts-f-pe').textContent=r?.pe!=null?r.pe:'—';$('ts-f-pb').textContent=r?.pb!=null?r.pb:'—';
+    $('ts-f-eps').textContent=r?.eps!=null?r.eps.toLocaleString('en-US'):'—';$('ts-f-roe').textContent=r?.roe!=null?r.roe+'%':'—';
+    $('ts-f-roa').textContent=r?.roa!=null?r.roa+'%':'—';$('ts-f-beta').textContent=r?.beta!=null?r.beta:'—';
+    $('ts-f-ff').textContent=r?.ff!=null?r.ff+'%':'—';$('ts-f-fo').textContent=r?.fo!=null?r.fo+'%':'—';
+    $('ts-f-cap').textContent=r?.cap!=null?r.cap.toLocaleString('en-US')+'T':'—';$('ts-f-nm').textContent=r?.nm!=null?r.nm+'%':'—';
+  };
+  if(c&&c!=='loading'){setR(c);return;}
+  if(c==='loading')return;
+  setR({});window._stockFundCache[sym]='loading';
+  fetch('/api/stock_info/'+encodeURIComponent(sym)).then(r=>r.json()).then(j=>{const res=(j&&j.ok&&j.ratios)?j.ratios:{};window._stockFundCache[sym]=res;if(_liteSymbol===sym)setR(res);}).catch(()=>{window._stockFundCache[sym]={};});
+}
+function _updateTradeSidebar(d){
+  if(!DOM.tsSidebar||!DOM.tsSidebar.classList.contains('on'))return;
+  const sym=_liteSymbol, name=d?.name||sym, ex=d?.ex?(d.ex==='HOSE'?'HSX':d.ex):'HSX', isIdx=_isIdx(sym);
+  const rowLim=$('ts-ceil')?.closest('.ts-row'),rowVal=$('ts-val-str')?.closest('.ts-row'),secDepth=$('ts-depth-body')?.closest('.ts-sec'),secActive=$('ts-bar-bu')?.closest('.ts-sec'),rowFRow=$('ts-f-buy')?.closest('.ts-row'),secFund=$('ts-sec-fund');
+  if(rowLim)rowLim.style.display=isIdx?'none':'';if(rowVal)rowVal.style.display=isIdx?'none':'';if(secDepth)secDepth.style.display=isIdx?'none':'';if(secActive)secActive.style.display=isIdx?'none':'';if(rowFRow)rowFRow.style.display='';if(secFund)secFund.style.display=isIdx?'none':'';if(!isIdx&&sym)_updateStockFund(sym);
+  const nameEl=$('ts-name'), subEl=$('ts-sub'), pEl=$('ts-price'), chgEl=$('ts-chg');
+  if(nameEl&&(nameEl.dataset.s!==sym||nameEl.textContent!==name)){
+    nameEl.dataset.s=sym;nameEl.textContent=name;nameEl.title=name;nameEl.classList.remove('scrolling');nameEl.style.removeProperty('--ts-scroll');
+    const wrapW=nameEl.parentElement?.clientWidth||175, diff=nameEl.scrollWidth-wrapW;
+    if(diff>4){nameEl.style.setProperty('--ts-scroll',`-${diff+4}px`);nameEl.classList.add('scrolling');}
+  }
+  const p=d?.price||0,pct=d?.pct||0,refP=d?.ref||(p&&isFinite(pct)&&pct!==-100?Math.round((p/(1+pct/100))*100)/100:0),ceilP=d?.ceil||0,floorP=d?.floor||0;
+  const c=(ceilP&&p>=ceilP-0.01)?'#9333ea':(floorP&&p<=floorP+0.01)?'#06b6d4':pct>0?'var(--green)':pct<0?'var(--red)':'#ca8a04', chg=p&&refP?Math.round((p-refP)*100)/100:0;
+  if(pEl){pEl.textContent=p?p.toFixed(2):'---';pEl.style.color=c;}
+  if(subEl)subEl.innerHTML=isIdx?'<b>INDEX</b>':`<b>${sym}:${ex}</b>`;
+  if(chgEl){chgEl.innerHTML=`${(chg>0?'+':'')+chg.toFixed(2)} <span style="font-weight:400">/</span> ${(pct>=0?'+':'')+pct.toFixed(2)}%`;chgEl.style.color=c;}
+  if(!d){
+    $('ts-depth-body').innerHTML='<tr><td colspan="4" style="text-align:center;padding:12px;color:var(--text-dim)">Đang tải...</td></tr>';
+    $('ts-vol-total').textContent='—';$('ts-bar-bu').style.width='50%';$('ts-bar-sd').style.width='50%';$('ts-vol-bu').textContent='—';$('ts-vol-sd').textContent='—';
+    $('ts-f-buy').textContent='—';$('ts-f-sell').textContent='—';const ne=$('ts-f-net');if(ne){ne.textContent='—';ne.className='';}$('ts-f-chart').innerHTML='';
+    const oe=$('ts-open'),he=$('ts-high'),le=$('ts-low'),vp=$('ts-vol-pct'),vs=$('ts-val-str');$('ts-ref').textContent='—';$('ts-ceil').textContent='—';$('ts-floor').textContent='—';if(oe){oe.textContent='—';oe.className='';}if(he){he.textContent='—';he.className='';}if(le){le.textContent='—';le.className='';}if(vp){vp.textContent='—';vp.className='';}if(vs)vs.textContent='—';
+    fetch('/api/quote_extra?syms='+encodeURIComponent(sym)).then(r=>r.json()).then(j=>{if(j.data?.[sym]){window._lastHmapData=Object.assign(window._lastHmapData||{},j.data);if(DOM.tsSidebar?.classList.contains('on')&&_liteSymbol===sym)_updateTradeSidebar(j.data[sym]);}}).catch(()=>{});return;
+  }
+  const cP=v=>!v?'':(ceilP&&v>=ceilP-0.01)?'ts-purple':(floorP&&v<=floorP+0.01)?'ts-cyan':(refP&&Math.abs(v-refP)<0.005)?'ts-yellow':v>refP?'ts-green':'ts-red';
+  const oEl=$('ts-open'),hEl=$('ts-high'),lEl=$('ts-low');$('ts-ref').textContent=refP?refP.toFixed(2):'—';$('ts-ceil').textContent=ceilP?ceilP.toFixed(2):'—';$('ts-floor').textContent=floorP?floorP.toFixed(2):'—';if(oEl){oEl.textContent=d.open?d.open.toFixed(2):'—';oEl.className=cP(d.open);}if(hEl){hEl.textContent=d.high?d.high.toFixed(2):'—';hEl.className=cP(d.high);}if(lEl){lEl.textContent=d.low?d.low.toFixed(2):'—';lEl.className=cP(d.low);}
+  const maxV=Math.max(d.b1v||0,d.b2v||0,d.b3v||0,d.a1v||0,d.a2v||0,d.a3v||0,1);
+  const bgB=v=>`background:linear-gradient(to left,rgba(220,38,38,0.12) ${Math.round((v||0)/maxV*100)}%,transparent 0%)`;
+  const bgA=v=>`background:linear-gradient(to right,rgba(220,38,38,0.12) ${Math.round((v||0)/maxV*100)}%,transparent 0%)`;
+  $('ts-depth-body').innerHTML=[[d.b1v,d.b1,d.a1,d.a1v],[d.b2v,d.b2,d.a2,d.a2v],[d.b3v,d.b3,d.a3,d.a3v]].map(r=>`<tr><td style="${bgB(r[0])}">${r[0]?(r[0]).toLocaleString('en-US'):'—'}</td><td class="${cP(r[1])}">${r[1]?Number(r[1]).toFixed(2):'—'}</td><td class="${cP(r[2])}">${r[2]?Number(r[2]).toFixed(2):'—'}</td><td style="${bgA(r[3])}">${r[3]?(r[3]).toLocaleString('en-US'):'—'}</td></tr>`).join('');
+  const bu=d.bu||0,sd=d.sd||0,hasB=(bu+sd)>0,tot=d.volume||(bu+sd)||0,buPct=hasB?Math.round(bu/(bu+sd)*100):50;
+  $('ts-vol-total').textContent=(tot).toLocaleString('en-US');$('ts-bar-bu').style.width=buPct+'%';$('ts-bar-sd').style.width=(100-buPct)+'%';$('ts-vol-bu').textContent=hasB?`${buPct}%`:'—';$('ts-vol-sd').textContent=hasB?`${100-buPct}%`:'—';
+  const mb=(_marketBundle||window._marketBundle)?.[sym],vf=(_liteVolForecast?.symbol===sym?_liteVolForecast:null)||mb?.vol_forecast,cds=((_liteTf||'1D')==='1D'&&window._liteChartCurrentSymbol===sym)?_liteData:mb?.candles,v=((_liteTf||'1D')==='1D'&&window._liteChartCurrentSymbol===sym)?_liteVolumeData:mb?.volume;
+  const pV=v?.length>1?(v[v.length-2]?.value||v[v.length-2]?.[1]||0):0,p1=vf?.ratio_prev?Math.round((vf.ratio_prev-1)*100):(pV&&tot?Math.round((tot/pV-1)*100):null);
+  const a50=v?.length>1?(()=>{const sl=v.slice(Math.max(0,v.length-51),v.length-1).map(x=>x?.value||x?.[1]||0);return sl.length?sl.reduce((a,b)=>a+b,0)/sl.length:0;})():0,p2=vf?.ratio_ma50?Math.round((vf.ratio_ma50-1)*100):(a50&&tot?Math.round((tot/a50-1)*100):null),vp=$('ts-vol-pct');
+  if(vp)vp.innerHTML=`${p1!=null?`<b class="${p1>0?'ts-green':p1<0?'ts-red':'ts-yellow'}">${p1>=0?'+':''}${p1}%</b>`:'—'} / ${p2!=null?`<b class="${p2>0?'ts-green':p2<0?'ts-red':'ts-yellow'}">${p2>=0?'+':''}${p2}% TB</b>`:'—'}`;
+  let av=((_liteTf||'1D')==='1D'&&window._liteChartCurrentSymbol===sym)?null:window._avCache?.[sym];if(!isIdx&&av==null&&cds?.length&&v?.length){let s=0,n=Math.min(20,cds.length);for(let i=cds.length-n;i<cds.length;i++)s+=(((v[i]?.value||v[i]?.[1]||0)*(cds[i]?.close||cds[i]?.[4]||0))/1e6);if(n)av=(window._avCache??={})[sym]=s/n;}
+  const fT=x=>!Number.isFinite(x)?'--':(x>=10?Math.round(x):x.toFixed(1))+'T',curTv=(d.total_value?d.total_value/1e9:(tot*(p||d.ref||0)/1e6)),vs=$('ts-val-str');
+  if(vs)vs.innerHTML=`<b>${fT(curTv)}</b> / <b>${fT(av)} TB</b>`;
+  const fh=_foreignHistCache.get(sym),lastF=fh?.list?.[fh.list.length-1],fb=isIdx?(lastF?.buyVal||0):(d?.fbval||0),fs=isIdx?(lastF?.sellVal||0):(d?.fsval||0),net=isIdx?(lastF?.netVal??(fb-fs)):(fb-fs),netEl=$('ts-f-net');
+  $('ts-f-buy').textContent=_fmtT(fb);$('ts-f-sell').textContent=_fmtT(fs);netEl.textContent=(net>0?'+':'')+_fmtT(net);netEl.className=net>0?'ts-green':net<0?'ts-red':'';
+  const curD=d?.date?String(d.date).slice(0,10):'',exp=isIdx?(Date.now()-(fh?.ts||0)>300000):(curD&&fh?.dt?fh.dt!==curD:Date.now()-(fh?.ts||0)>43200000);if(!fh||exp){if(!fh){const sc=$('ts-f-chart');if(sc)sc.innerHTML='';}_foreignHistCache.set(sym,{list:fh?.list||[],ts:Date.now(),dt:curD});fetch('/api/stock_foreign_10d/'+encodeURIComponent(sym)).then(r=>r.json()).then(j=>{const list=j.data||[];_foreignHistCache.set(sym,{list,ts:Date.now(),dt:curD});if(DOM.tsSidebar?.classList.contains('on')&&_liteSymbol===sym){if(isIdx&&list.length){const lF=list[list.length-1],iB=lF.buyVal||0,iS=lF.sellVal||0,iN=lF.netVal??(iB-iS);$('ts-f-buy').textContent=_fmtT(iB);$('ts-f-sell').textContent=_fmtT(iS);netEl.textContent=(iN>0?'+':'')+_fmtT(iN);netEl.className=iN>0?'ts-green':iN<0?'ts-red':'';}_renderForeign10dChart(sym,list,isIdx?(list[list.length-1]?.netVal??net):net,d?.date);}}).catch(()=>{_foreignHistCache.delete(sym);});}
+  if(fh?.list?.length)_renderForeign10dChart(sym,fh.list,net,d?.date);
+}
+function _toggleTradeSidebar(){
+  const on=DOM.tsSidebar.classList.toggle('on');DOM.liteChartFrame.classList.toggle('trade-sidebar-on',on);DOM.tsToggleBtn.classList.toggle('on',on);
+  localStorage.setItem('dashboard_trade_sidebar',on?'1':'0');_liteApplyChartSizes();resizeLiteDrawCanvas();redrawLiteDrawings();
+  if(on)_updateTradeSidebar(window._lastHmapData?.[_liteSymbol]);
+}
+DOM.tsToggleBtn?.addEventListener('click',e=>{e.stopPropagation();_toggleTradeSidebar();});
+if(localStorage.getItem('dashboard_trade_sidebar')==='1'){DOM.tsSidebar.classList.add('on');DOM.liteChartFrame.classList.add('trade-sidebar-on');DOM.tsToggleBtn.classList.add('on');if(window._lastHmapData?.[_liteSymbol])_updateTradeSidebar(window._lastHmapData[_liteSymbol]);}
 function _updateVietstockIframeIfActive(sym){
   if(!DOM.liteChartFrame.classList.contains('vietstock-mode'))return;
   DOM.liteVietstockIframe.src='https://ta.vietstock.vn/?stockcode='+(sym||_liteSymbol||'VNINDEX').toLowerCase();
@@ -9870,7 +10128,7 @@ async function init(){
       _suppressFlashUntil=Date.now()+10000;
       _checkConn();
       if(_pendingHmapData){
-        renderHeatmap(_pendingHmapData);
+        renderHeatmap(_pendingHmapData);if(DOM.tsSidebar?.classList.contains('on'))_updateTradeSidebar(_pendingHmapData[_liteSymbol]);if(typeof _liteSyncLive==='function')_liteSyncLive(_pendingHmapData[_liteSymbol]);
         const activeTab=DOM.triTabs?.querySelector('.tri-tab.on')?.dataset.tab;
         if(activeTab==='treemap')renderTreemap(_pendingHmapData);
         if(_lastStrengthRows.length)renderStrengthList(_lastStrengthRows);
