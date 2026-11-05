@@ -638,31 +638,32 @@ def api_stock_info(symbol):
     with _stock_info_lock:
         cached = _stock_info_cache.get("symbols", {}).get(sym)
         if cached and "beta" in cached.get("ratios", {}): return jsonify({"ok": True, "symbol": sym, "ratios": cached.get("ratios", {}), "foreign_10d": cached.get("foreign_10d", [])})
-        already = sym in _stock_info_fetching
-        if not already: _stock_info_fetching.add(sym)
+        already = sym in _stock_info_fetching; (None if already else _stock_info_fetching.add(sym))
     if already:
         for _ in range(25):
             time.sleep(0.1)
-            with _stock_info_lock:
-                cached = _stock_info_cache.get("symbols", {}).get(sym)
-                if cached and "beta" in cached.get("ratios", {}): return jsonify({"ok": True, "symbol": sym, "ratios": cached.get("ratios", {}), "foreign_10d": cached.get("foreign_10d", [])})
+            with _stock_info_lock: cached = _stock_info_cache.get("symbols", {}).get(sym)
+            if cached and "beta" in cached.get("ratios", {}): return jsonify({"ok": True, "symbol": sym, "ratios": cached.get("ratios", {}), "foreign_10d": cached.get("foreign_10d", [])})
         return jsonify({"ok": False, "symbol": sym, "ratios": {}, "foreign_10d": []})
     try: info = _fetch_single_stock_info(sym)
     finally:
         with _stock_info_lock: _stock_info_fetching.discard(sym)
     if info:
         with _stock_info_lock: _stock_info_cache.setdefault("symbols", {})[sym] = info
-        print(f"  [Dashboard] ℹ️ Mã lạ {sym} ngoài STOCK_INFO cache pool → Tải trực tiếp từ VNDirect & lưu RAM.")
         return jsonify({"ok": True, "symbol": sym, "ratios": info.get("ratios", {}), "foreign_10d": info.get("foreign_10d", [])})
     return jsonify({"ok": False, "symbol": sym, "ratios": {}, "foreign_10d": []})
+
+@app.route("/api/stock_info_all")
+def api_stock_info_all():
+    if not hasattr(api_stock_info_all, "_mb"): setattr(api_stock_info_all, "_mb", print("  [Dashboard] ✅ Trình duyệt đã nạp STOCK_INFO từ RAM máy chủ."))
+    with _stock_info_lock: return jsonify({"ok": True, "symbols": _stock_info_cache.get("symbols", {})})
 
 @app.route("/api/stock_foreign_10d/<symbol>")
 def api_stock_foreign_10d(symbol):
     sym = (symbol or "").upper().strip()
     if not sym or not sym.isalnum(): return jsonify({"data": []})
-    with _stock_info_lock:
-        cf = _stock_info_cache.get("symbols", {}).get(sym, {}).get("foreign_10d")
-        if cf: return jsonify({"data": cf})
+    with _stock_info_lock: cf = _stock_info_cache.get("symbols", {}).get(sym, {}).get("foreign_10d")
+    if cf: return jsonify({"data": cf})
     now, ck, ttl = time.time(), f"f10d_{sym}", (300 if sym in _RS_EXCLUDE_SYMBOLS or "INDEX" in sym else 43200)
     with _vnd_lock:
         if ck in _vnd_cache and (now - _vnd_cache[ck]["ts"] < ttl): return jsonify({"data": _vnd_cache[ck]["data"]})
@@ -7056,26 +7057,25 @@ const LITE_CHART_RETRY_MAX=6,LITE_CHART_RETRY_DELAY=4000;
 let _liteReqId=0;
 let _marketBundle=null;
 async function _loadMarketBundle(retryCount=0){
-  if(!_marketBundle&&window.parent!==window&&window.parent._marketBundle){
-    _marketBundle=window.parent._marketBundle;
-    window._marketBundle=_marketBundle;
-    return;
-  }
+  if(!_marketBundle&&window.parent!==window&&window.parent._marketBundle){_marketBundle=window.parent._marketBundle;window._marketBundle=_marketBundle;return;}
   try{
     const j=await fetch('/data/market_bundle.json?t='+Date.now()).then(r=>r.json()).catch(()=>fetch('/api/market_bundle?t='+Date.now()).then(r=>r.json()));
     if(j&&j.symbols&&Object.keys(j.symbols).length>0){
-      _marketBundle=j.symbols;
-      window._marketBundle=_marketBundle;
+      _marketBundle=j.symbols;window._marketBundle=_marketBundle;
       if(_liteSymbol&&(!_liteData||!_liteData.length)) loadLiteChart(_liteSymbol);
       if(!window._mbRefreshTimer) window._mbRefreshTimer = setInterval(()=>{const d=new Date(),t=d.getHours()*100+d.getMinutes();if(t>=845&&t<=1515&&!document.hidden)_loadMarketBundle();}, 120000);
       return;
     }
   }catch(e){}
-  if(retryCount < 8){
-    setTimeout(()=>_loadMarketBundle(retryCount+1), 600);
-  }
+  if(retryCount < 8) setTimeout(()=>_loadMarketBundle(retryCount+1), 600);
 }
-
+async function _loadStockInfoBundle(){
+  if(window.parent!==window&&window.parent._stockFundCache){window._stockFundCache=window.parent._stockFundCache;return;}
+  try{
+    const j=await fetch('/api/stock_info_all?t='+Date.now()).then(r=>r.json()).catch(()=>fetch('/data/stock_info_cache.json?t='+Date.now()).then(r=>r.json()));
+    const syms=j?.symbols;if(syms&&typeof syms==='object'){const curD=new Date().toISOString().slice(0,10);Object.entries(syms).forEach(([s,v])=>{if(v.ratios)(window._stockFundCache??={})[s]=v.ratios;if(v.foreign_10d?.length)_foreignHistCache.set(s,{list:v.foreign_10d,ts:Date.now(),dt:curD});});if(DOM.tsSidebar?.classList.contains('on')&&_liteSymbol){_updateStockFund(_liteSymbol);if(window._lastHmapData?.[_liteSymbol])_updateTradeSidebar(window._lastHmapData[_liteSymbol]);}}
+  }catch(e){}
+}
 function _liteApplyChartPayload(j,s,skipPopoutSync){
   setLiteTf(j.timeframe||_liteTf);
   _liteLSSet(LITE_LAST_SYMBOL_KEY,s);
@@ -10097,7 +10097,7 @@ async function init(){
     await _loadMarketBundle();
     loadLiteChart(_liteSymbol);
     DOM.liteChartFrame?.focus();
-    await Promise.all([fetchSigs(),fetchHmap()]);
+    await Promise.all([fetchSigs(),fetchHmap(),_loadStockInfoBundle()]);
     _lgFillMissingQuotes(true);
     setInterval(fetchSigs,SIG_TTL*1000);
     setInterval(fetchHmap,HMAP_TTL*1000);
@@ -10107,7 +10107,7 @@ async function init(){
   await _loadMarketBundle();
   loadLiteChart(_liteSymbol);
   await loadConfig();
-  await Promise.all([fetchSigs(),fetchHmap(),fetchHealth(),loadAlerts(),pollAlertFeed(false)]);
+  await Promise.all([fetchSigs(),fetchHmap(),fetchHealth(),loadAlerts(),pollAlertFeed(false),_loadStockInfoBundle()]);
   _lgFillMissingQuotes(true);
   setInterval(fetchSigs,SIG_TTL*1000);
   setInterval(fetchHealth,HEALTH_TTL*1000);
