@@ -10,7 +10,7 @@ import gzip
 import hmac
 import json
 import math
-import os
+import os, re
 import requests
 import sqlite3
 import threading
@@ -573,9 +573,7 @@ def api_proprietary_flow():
 
 def _save_stock_info_to_disk():
     try:
-        tmp = _STOCK_INFO_CACHE_FILE + ".tmp"; os.makedirs(os.path.dirname(_STOCK_INFO_CACHE_FILE), exist_ok=True)
-        with _stock_info_lock: payload = {"version": 3, "date": _stock_info_cache.get("date"), "updated_at": datetime.now(TZ_VN).strftime('%Y-%m-%d %H:%M:%S'), "symbols": _stock_info_cache.get("symbols", {})}
-        with open(tmp, "w", encoding="utf-8") as f: json.dump(payload, f, ensure_ascii=False)
+        tmp = _STOCK_INFO_CACHE_FILE + ".tmp"; os.makedirs(os.path.dirname(_STOCK_INFO_CACHE_FILE), exist_ok=True); (open(tmp, "w", encoding="utf-8").write(json.dumps({"version": 3, "date": _stock_info_cache.get("date"), "bl_month": _stock_info_cache.get("bl_month"), "updated_at": datetime.now(TZ_VN).strftime('%Y-%m-%d %H:%M:%S'), "symbols": _stock_info_cache.get("symbols", {})}, ensure_ascii=False)))
         os.replace(tmp, _STOCK_INFO_CACHE_FILE)
     except Exception as e: print(f"  [Dashboard] ⚠️  Lưu STOCK_INFO cache xuống đĩa lỗi: {e}")
 
@@ -584,49 +582,54 @@ def _load_stock_info_from_disk():
         if not os.path.isfile(_STOCK_INFO_CACHE_FILE): return
         with open(_STOCK_INFO_CACHE_FILE, "r", encoding="utf-8") as f: saved = json.load(f)
         if isinstance(saved, dict) and saved.get("version") == 3 and saved.get("symbols"):
-            with _stock_info_lock: _stock_info_cache["date"], _stock_info_cache["symbols"] = saved.get("date"), saved.get("symbols", {})
-            d_str = saved.get("date") or ""
-            print(f"  [Dashboard] ✅ Nạp lại STOCK_INFO cache từ đĩa: {len(saved['symbols'])} mã" + (f" (phiên {d_str})" if d_str else "") + ".")
+            with _stock_info_lock: _stock_info_cache["date"], _stock_info_cache["bl_month"], _stock_info_cache["symbols"] = saved.get("date"), saved.get("bl_month"), saved.get("symbols", {})
+            d_str = saved.get("date") or ""; print(f"  [Dashboard] ✅ Nạp lại STOCK_INFO cache từ đĩa: {len(saved['symbols'])} mã" + (f" (phiên {d_str})" if d_str else "") + ".")
     except Exception as e: print(f"  [Dashboard] ⚠️  Nạp STOCK_INFO cache từ đĩa lỗi: {e}")
 
 _VND_RATIO_LIST = "MARKETCAP,PRICE_TO_EARNINGS,PRICE_TO_BOOK,EPS_TR,DIVIDEND_YIELD,ROAE_TR_AVG5Q,ROAA_TR_AVG5Q,NET_MARGIN_TR,BETA,FREEFLOAT,FOREIGN_OWNERSHIP"
-def _fetch_single_stock_info(sym):
+def _fetch_single_stock_info(sym, need_bl=False):
+    bl_text = ""
+    if need_bl:
+        for _ in range(3):
+            try:
+                time.sleep(0.08); d = _vnd_fetch_json(f"{VND_BASE}/company_notes?q=code:{sym}~locale:VN").get("data", [])
+                if d and isinstance(d, list): raw = d[0].get("businessMarket") or ""; bl_text = re.sub(r'<[^>]+>', '', re.sub(r'<br\s*/?>', '\n', raw, flags=re.I)).replace('\r', '').strip()
+                if bl_text: break
+            except Exception: time.sleep(0.2)
     for att in range(2):
         try:
-            time.sleep(0.08 if att == 0 else 0.35)
-            rf = _vnd_fetch_json(f"{VND_BASE}/foreigns?q=code:{sym}&sort=tradingDate:desc&size=15").get("data", [])
-            rr = _vnd_fetch_json(f"{VND_BASE}/ratios?q=code:{sym}~ratioCode:{_VND_RATIO_LIST}&sort=reportDate:desc&size=200").get("data", [])
-            f10d = [{"date": str(r.get("tradingDate") or ""), "netVal": float(r.get("netVal") or 0.0), "buyVal": float(r.get("buyVal") or r.get("buyingVal") or 0.0), "sellVal": float(r.get("sellVal") or r.get("sellingVal") or 0.0)} for r in reversed(rf)]
-            rm = {}
+            time.sleep(0.08 if att == 0 else 0.35); rf = _vnd_fetch_json(f"{VND_BASE}/foreigns?q=code:{sym}&sort=tradingDate:desc&size=15").get("data", [])
+            rr = _vnd_fetch_json(f"{VND_BASE}/ratios?q=code:{sym}~ratioCode:{_VND_RATIO_LIST}&sort=reportDate:desc&size=200").get("data", []); f10d = [{"date": str(r.get("tradingDate") or ""), "netVal": float(r.get("netVal") or 0.0), "buyVal": float(r.get("buyVal") or r.get("buyingVal") or 0.0), "sellVal": float(r.get("sellVal") or r.get("sellingVal") or 0.0)} for r in reversed(rf)]; rm = {}
             for it in rr:
                 c = it.get("ratioCode")
                 if c and c not in rm and it.get("value") is not None:
                     try: rm[c] = float(it["value"])
                     except (ValueError, TypeError): pass
             cap = rm.get("MARKETCAP"); cap_t = round(cap / 1e9) if (cap and cap > 1e6) else (round(cap) if cap else None)
-            return {"ratios": {"pe": round(rm["PRICE_TO_EARNINGS"], 2) if "PRICE_TO_EARNINGS" in rm else None, "pb": round(rm["PRICE_TO_BOOK"], 2) if "PRICE_TO_BOOK" in rm else None, "eps": round(rm["EPS_TR"], 0) if "EPS_TR" in rm else None, "roe": round(rm["ROAE_TR_AVG5Q"] * 100, 1) if "ROAE_TR_AVG5Q" in rm else None, "roa": round(rm["ROAA_TR_AVG5Q"] * 100, 1) if "ROAA_TR_AVG5Q" in rm else None, "beta": round(rm["BETA"], 2) if "BETA" in rm else None, "ff": round(rm["FREEFLOAT"] * 100, 1) if "FREEFLOAT" in rm else None, "fo": round(rm["FOREIGN_OWNERSHIP"] * 100, 1) if "FOREIGN_OWNERSHIP" in rm else None, "cap": cap_t, "nm": round(rm["NET_MARGIN_TR"] * 100, 1) if "NET_MARGIN_TR" in rm else None}, "foreign_10d": f10d}
+            return {"ratios": {"pe": round(rm["PRICE_TO_EARNINGS"], 2) if "PRICE_TO_EARNINGS" in rm else None, "pb": round(rm["PRICE_TO_BOOK"], 2) if "PRICE_TO_BOOK" in rm else None, "eps": round(rm["EPS_TR"], 0) if "EPS_TR" in rm else None, "roe": round(rm["ROAE_TR_AVG5Q"] * 100, 1) if "ROAE_TR_AVG5Q" in rm else None, "roa": round(rm["ROAA_TR_AVG5Q"] * 100, 1) if "ROAA_TR_AVG5Q" in rm else None, "beta": round(rm["BETA"], 2) if "BETA" in rm else None, "ff": round(rm["FREEFLOAT"] * 100, 1) if "FREEFLOAT" in rm else None, "fo": round(rm["FOREIGN_OWNERSHIP"] * 100, 1) if "FOREIGN_OWNERSHIP" in rm else None, "cap": cap_t, "nm": round(rm["NET_MARGIN_TR"] * 100, 1) if "NET_MARGIN_TR" in rm else None}, "foreign_10d": f10d, "bl": bl_text}
         except Exception:
             if att == 1: return None
 
 def warm_stock_info_cache(symbols=None, force=False):
-    today_str, now_time = datetime.now(TZ_VN).strftime('%Y-%m-%d'), int(datetime.now(TZ_VN).strftime("%H%M%S"))
-    with _stock_info_lock: c_date = _stock_info_cache.get("date")
+    today_dt = datetime.now(TZ_VN); today_str, now_time, cur_m = today_dt.strftime('%Y-%m-%d'), int(today_dt.strftime("%H%M%S")), today_dt.strftime('%Y-%m')
+    with _stock_info_lock: c_date, c_bl_m, cur_syms = _stock_info_cache.get("date"), _stock_info_cache.get("bl_month"), _stock_info_cache.get("symbols", {})
     if not (force or not c_date or (today_str > c_date and now_time >= 83000)): return
-    raw = symbols if symbols is not None else (_get_rs_universe_symbols() if _get_rs_universe_symbols else [])
-    syms = [s for s in (raw or []) if s not in _RS_EXCLUDE_SYMBOLS and "INDEX" not in s]
+    raw = symbols if symbols is not None else (_get_rs_universe_symbols() if _get_rs_universe_symbols else []); syms = [s for s in (raw or []) if s not in _RS_EXCLUDE_SYMBOLS and "INDEX" not in s]
     if not syms: return
-    t0 = time.time(); print(f"  [Dashboard] 🌐 Nạp STOCK_INFO cache đa luồng [8 luồng, 0.08s]: {len(syms)} mã...")
+    need_bl = force or (c_bl_m != cur_m); t0 = time.time(); print(f"  [Dashboard] 🌐 Nạp STOCK_INFO cache đa luồng [8 luồng, 0.08s]: {len(syms)} mã...")
     from concurrent.futures import ThreadPoolExecutor; res = {}
     with ThreadPoolExecutor(max_workers=8) as ex:
-        futs = {ex.submit(_fetch_single_stock_info, s): s for s in syms}
+        futs = {ex.submit(_fetch_single_stock_info, s, need_bl): s for s in syms}
         for fut in futs:
-            try: v = fut.result(); (res.__setitem__(futs[fut], v) if v else None)
+            try: (res.__setitem__(futs[fut], v) if (v := fut.result()) else None)
             except Exception: pass
     if len(res) < len(syms):
-        for s in [x for x in syms if x not in res]:
-            v = _fetch_single_stock_info(s); (res.__setitem__(s, v) if v else None)
+        for s in [x for x in syms if x not in res]: v = _fetch_single_stock_info(s, need_bl); (res.__setitem__(s, v) if v else None)
     if res:
-        with _stock_info_lock: _stock_info_cache["date"], _ = today_str, _stock_info_cache["symbols"].update(res)
+        with _stock_info_lock:
+            for s, item in res.items():
+                if not item.get("bl") and _stock_info_cache.get("symbols", {}).get(s, {}).get("bl"): item["bl"] = _stock_info_cache["symbols"][s]["bl"]
+            _stock_info_cache["date"] = today_str; (None if not need_bl else _stock_info_cache.__setitem__("bl_month", cur_m)); _stock_info_cache["symbols"] = res
         _save_stock_info_to_disk(); print(f"  [Dashboard] ✅ Đã lưu STOCK_INFO cache xuống đĩa: {len(res)}/{len(syms)} mã (xong trong {time.time() - t0:.1f}s).")
     else: print("  [Dashboard] ⚠️ Kéo mới STOCK_INFO từ VNDirect thất bại → Giữ nguyên cache cũ từ đĩa.")
 
@@ -634,24 +637,21 @@ def warm_stock_info_cache(symbols=None, force=False):
 def api_stock_info(symbol):
     sym = (symbol or "").upper().strip()
     if not sym or not sym.isalnum(): return jsonify({"ok": False})
-    if sym in _RS_EXCLUDE_SYMBOLS or "INDEX" in sym: return jsonify({"ok": True, "symbol": sym, "is_index": True, "ratios": {}, "foreign_10d": []})
+    if sym in _RS_EXCLUDE_SYMBOLS or "INDEX" in sym: return jsonify({"ok": True, "symbol": sym, "is_index": True, "ratios": {}, "foreign_10d": [], "bl": ""})
     with _stock_info_lock:
         cached = _stock_info_cache.get("symbols", {}).get(sym)
-        if cached and "beta" in cached.get("ratios", {}): return jsonify({"ok": True, "symbol": sym, "ratios": cached.get("ratios", {}), "foreign_10d": cached.get("foreign_10d", [])})
+        if cached and "beta" in cached.get("ratios", {}): return jsonify({"ok": True, "symbol": sym, "ratios": cached.get("ratios", {}), "foreign_10d": cached.get("foreign_10d", []), "bl": cached.get("bl", "")})
         already = sym in _stock_info_fetching; (None if already else _stock_info_fetching.add(sym))
     if already:
         for _ in range(25):
-            time.sleep(0.1)
-            with _stock_info_lock: cached = _stock_info_cache.get("symbols", {}).get(sym)
-            if cached and "beta" in cached.get("ratios", {}): return jsonify({"ok": True, "symbol": sym, "ratios": cached.get("ratios", {}), "foreign_10d": cached.get("foreign_10d", [])})
-        return jsonify({"ok": False, "symbol": sym, "ratios": {}, "foreign_10d": []})
-    try: info = _fetch_single_stock_info(sym)
-    finally:
-        with _stock_info_lock: _stock_info_fetching.discard(sym)
+            time.sleep(0.1); cached = _stock_info_cache.get("symbols", {}).get(sym)
+            if cached and "beta" in cached.get("ratios", {}): return jsonify({"ok": True, "symbol": sym, "ratios": cached.get("ratios", {}), "foreign_10d": cached.get("foreign_10d", []), "bl": cached.get("bl", "")})
+        return jsonify({"ok": False, "symbol": sym, "ratios": {}, "foreign_10d": [], "bl": ""})
+    try: info = _fetch_single_stock_info(sym, need_bl=True)
+    finally: _stock_info_fetching.discard(sym)
     if info:
-        with _stock_info_lock: _stock_info_cache.setdefault("symbols", {})[sym] = info
-        return jsonify({"ok": True, "symbol": sym, "ratios": info.get("ratios", {}), "foreign_10d": info.get("foreign_10d", [])})
-    return jsonify({"ok": False, "symbol": sym, "ratios": {}, "foreign_10d": []})
+        with _stock_info_lock: _stock_info_cache.setdefault("symbols", {})[sym] = info; return jsonify({"ok": True, "symbol": sym, "ratios": info.get("ratios", {}), "foreign_10d": info.get("foreign_10d", []), "bl": info.get("bl", "")})
+    return jsonify({"ok": False, "symbol": sym, "ratios": {}, "foreign_10d": [], "bl": ""})
 
 @app.route("/api/stock_info_all")
 def api_stock_info_all():
@@ -662,15 +662,15 @@ def api_stock_info_all():
 def api_stock_foreign_10d(symbol):
     sym = (symbol or "").upper().strip()
     if not sym or not sym.isalnum(): return jsonify({"data": []})
-    with _stock_info_lock: cf = _stock_info_cache.get("symbols", {}).get(sym, {}).get("foreign_10d")
-    if cf: return jsonify({"data": cf})
-    now, ck, ttl = time.time(), f"f10d_{sym}", (300 if sym in _RS_EXCLUDE_SYMBOLS or "INDEX" in sym else 43200)
-    with _vnd_lock:
-        if ck in _vnd_cache and (now - _vnd_cache[ck]["ts"] < ttl): return jsonify({"data": _vnd_cache[ck]["data"]})
+    with _stock_info_lock:
+        if cf := _stock_info_cache.get("symbols", {}).get(sym, {}).get("foreign_10d"): return jsonify({"data": cf})
+    is_idx, now, ck = (sym in _RS_EXCLUDE_SYMBOLS or "INDEX" in sym), time.time(), f"f10d_{sym}"
+    if is_idx and ck in _vnd_cache and (now - _vnd_cache[ck]["ts"] < 300):
+        with _vnd_lock: return jsonify({"data": _vnd_cache[ck]["data"]})
     try:
         rows = _vnd_fetch_json(f"{VND_BASE}/foreigns?q=code:{sym}&sort=tradingDate:desc&size=15").get("data", [])
         out = [{"date": str(r.get("tradingDate") or ""), "netVal": float(r.get("netVal") or 0.0), "buyVal": float(r.get("buyVal") or r.get("buyingVal") or 0.0), "sellVal": float(r.get("sellVal") or r.get("sellingVal") or 0.0)} for r in reversed(rows)]
-        with _vnd_lock: _vnd_cache[ck] = {"data": out, "ts": now}
+        with (_vnd_lock if is_idx else _stock_info_lock): (_vnd_cache.__setitem__(ck, {"data": out, "ts": now}) if is_idx else _stock_info_cache.setdefault("symbols", {}).setdefault(sym, {}).__setitem__("foreign_10d", out))
         return jsonify({"data": out})
     except Exception: return jsonify({"data": []})
 
@@ -3912,7 +3912,7 @@ body:not(.key-nav) .lg-sym-item.lg-follow:hover,
         <div class="ts-sec"><div class="ts-sec-title">BƯỚC GIÁ</div><table class="ts-tbl"><thead><tr><th>KL Mua</th><th>Giá Mua</th><th>Giá Bán</th><th>KL Bán</th></tr></thead><tbody id="ts-depth-body"></tbody></table></div>
         <div class="ts-sec"><div class="ts-sec-title">KHỚP CHỦ ĐỘNG</div><div class="ts-row"><span>Tổng KL:</span><b id="ts-vol-total">—</b></div><div class="ts-bar"><div class="ts-bar-bu" id="ts-bar-bu" style="width:50%"></div><div class="ts-bar-sd" id="ts-bar-sd" style="width:50%"></div></div><div class="ts-row ts-split"><span class="ts-green">Mua: <b id="ts-vol-bu">—</b></span><span class="ts-red">Bán: <b id="ts-vol-sd">—</b></span></div></div>
         <div class="ts-sec"><div class="ts-sec-title">KHỐI NGOẠI</div><div class="ts-row ts-split"><span>Mua: <b id="ts-f-buy" class="ts-green">—</b></span><span>Bán: <b id="ts-f-sell" class="ts-red">—</b></span><span>Ròng: <b id="ts-f-net">—</b></span></div><div class="ts-chart-wrap"><svg id="ts-f-chart" viewBox="0 0 250 70" class="ts-f-svg"></svg><div class="ts-f-tip" id="ts-f-tip"></div></div></div>
-        <div class="ts-sec" id="ts-sec-fund"><div class="ts-sec-title">CƠ BẢN</div><div class="ts-fund-grid"><div class="ts-fund-cell"><span>P/E:</span><b id="ts-f-pe">—</b></div><div class="ts-fund-cell"><span>P/B:</span><b id="ts-f-pb">—</b></div><div class="ts-fund-cell"><span>ROA:</span><b id="ts-f-roa">—</b></div><div class="ts-fund-cell"><span>ROE:</span><b id="ts-f-roe">—</b></div><div class="ts-fund-cell"><span>EPS:</span><b id="ts-f-eps">—</b></div><div class="ts-fund-cell"><span>Beta:</span><b id="ts-f-beta">—</b></div><div class="ts-fund-cell"><span>Float:</span><b id="ts-f-ff">—</b></div><div class="ts-fund-cell"><span>SH NN:</span><b id="ts-f-fo">—</b></div><div class="ts-fund-cell"><span>Vốn hóa:</span><b id="ts-f-cap">—</b></div><div class="ts-fund-cell"><span>Biên LNR:</span><b id="ts-f-nm">—</b></div></div></div>
+        <div class="ts-sec" id="ts-sec-fund"><div class="ts-sec-title">CƠ BẢN</div><div class="ts-fund-grid"><div class="ts-fund-cell"><span>P/E:</span><b id="ts-f-pe">—</b></div><div class="ts-fund-cell"><span>P/B:</span><b id="ts-f-pb">—</b></div><div class="ts-fund-cell"><span>ROA:</span><b id="ts-f-roa">—</b></div><div class="ts-fund-cell"><span>ROE:</span><b id="ts-f-roe">—</b></div><div class="ts-fund-cell"><span>EPS:</span><b id="ts-f-eps">—</b></div><div class="ts-fund-cell"><span>Beta:</span><b id="ts-f-beta">—</b></div><div class="ts-fund-cell"><span>Float:</span><b id="ts-f-ff">—</b></div><div class="ts-fund-cell"><span>SH NN:</span><b id="ts-f-fo">—</b></div><div class="ts-fund-cell"><span>Vốn hóa:</span><b id="ts-f-cap">—</b></div><div class="ts-fund-cell"><span>Biên LNR:</span><b id="ts-f-nm">—</b></div></div></div><div class="ts-sec" id="ts-sec-bl"><div class="ts-sec-title" id="ts-bl-toggle" style="cursor:pointer;display:flex;justify-content:space-between;align-items:center;user-select:none"><span>LĨNH VỰC KD</span><span id="ts-bl-arrow" style="font-size:10px;color:var(--muted)">▶</span></div><div id="ts-bl-body" style="display:none;margin-top:4px;padding:4px 6px;background:rgba(255,255,255,0.03);border-radius:4px;font-size:11px;line-height:1.45;color:var(--text);max-height:320px;overflow-y:auto;white-space:pre-line;text-align:justify;scrollbar-width:thin"></div></div>
       </div>
     </div>
   </div>
@@ -7070,10 +7070,10 @@ async function _loadMarketBundle(retryCount=0){
   if(retryCount < 8) setTimeout(()=>_loadMarketBundle(retryCount+1), 600);
 }
 async function _loadStockInfoBundle(){
-  if(window.parent!==window&&window.parent._stockFundCache){window._stockFundCache=window.parent._stockFundCache;return;}
+  if(window.parent!==window&&window.parent._stockFundCache){window._stockFundCache=window.parent._stockFundCache;if(window.parent._stockBlCache)window._stockBlCache=window.parent._stockBlCache;return;}
   try{
     const j=await fetch('/api/stock_info_all?t='+Date.now()).then(r=>r.json()).catch(()=>fetch('/data/stock_info_cache.json?t='+Date.now()).then(r=>r.json()));
-    const syms=j?.symbols;if(syms&&typeof syms==='object'){const curD=new Date().toISOString().slice(0,10);Object.entries(syms).forEach(([s,v])=>{if(v.ratios)(window._stockFundCache??={})[s]=v.ratios;if(v.foreign_10d?.length)_foreignHistCache.set(s,{list:v.foreign_10d,ts:Date.now(),dt:curD});});if(DOM.tsSidebar?.classList.contains('on')&&_liteSymbol){_updateStockFund(_liteSymbol);if(window._lastHmapData?.[_liteSymbol])_updateTradeSidebar(window._lastHmapData[_liteSymbol]);}}
+    const syms=j?.symbols;if(syms&&typeof syms==='object'){const curD=new Date().toISOString().slice(0,10);Object.entries(syms).forEach(([s,v])=>{if(v.ratios)(window._stockFundCache??={})[s]=v.ratios;if(v.bl)(window._stockBlCache??={})[s]=v.bl;if(v.foreign_10d?.length)_foreignHistCache.set(s,{list:v.foreign_10d,ts:Date.now(),dt:curD});});if(DOM.tsSidebar?.classList.contains('on')&&_liteSymbol){_updateStockFund(_liteSymbol);if(window._lastHmapData?.[_liteSymbol])_updateTradeSidebar(window._lastHmapData[_liteSymbol]);}}
   }catch(e){}
 }
 function _liteApplyChartPayload(j,s,skipPopoutSync){
@@ -9776,23 +9776,23 @@ function _renderForeign10dChart(sym,rows,liveNet,dDate){
   svg.onmouseleave=()=>{if(tip)tip.style.display='none';const b=$('ts-f-band');if(b)b.setAttribute('opacity','0');};
 }
 function _updateStockFund(sym){
-  const c=(window._stockFundCache??={})[sym],setR=r=>{
+  const c=(window._stockFundCache??={})[sym],bl=(window._stockBlCache??={})[sym],setBL=t=>{const b=$('ts-bl-body');if(b)b.textContent=t||'Chưa có dữ liệu lĩnh vực kinh doanh.';},setR=r=>{
     $('ts-f-pe').textContent=r?.pe!=null?r.pe:'—';$('ts-f-pb').textContent=r?.pb!=null?r.pb:'—';
     $('ts-f-eps').textContent=r?.eps!=null?r.eps.toLocaleString('en-US'):'—';$('ts-f-roe').textContent=r?.roe!=null?r.roe+'%':'—';
     $('ts-f-roa').textContent=r?.roa!=null?r.roa+'%':'—';$('ts-f-beta').textContent=r?.beta!=null?r.beta:'—';
     $('ts-f-ff').textContent=r?.ff!=null?r.ff+'%':'—';$('ts-f-fo').textContent=r?.fo!=null?r.fo+'%':'—';
     $('ts-f-cap').textContent=r?.cap!=null?r.cap.toLocaleString('en-US')+'T':'—';$('ts-f-nm').textContent=r?.nm!=null?r.nm+'%':'—';
   };
-  if(c&&c!=='loading'){setR(c);return;}
+  if(c&&c!=='loading'){setR(c);setBL(bl);return;}
   if(c==='loading')return;
-  setR({});window._stockFundCache[sym]='loading';
-  fetch('/api/stock_info/'+encodeURIComponent(sym)).then(r=>r.json()).then(j=>{const res=(j&&j.ok&&j.ratios)?j.ratios:{};window._stockFundCache[sym]=res;if(_liteSymbol===sym)setR(res);}).catch(()=>{window._stockFundCache[sym]={};});
+  setR({});setBL('');window._stockFundCache[sym]='loading';
+  fetch('/api/stock_info/'+encodeURIComponent(sym)).then(r=>r.json()).then(j=>{const res=(j&&j.ok&&j.ratios)?j.ratios:{};window._stockFundCache[sym]=res;if(j?.bl)(window._stockBlCache??={})[sym]=j.bl;if(_liteSymbol===sym){setR(res);setBL(j?.bl);}}).catch(()=>{window._stockFundCache[sym]={};});
 }
 function _updateTradeSidebar(d){
   if(!DOM.tsSidebar||!DOM.tsSidebar.classList.contains('on'))return;
   const sym=_liteSymbol, name=d?.name||sym, ex=d?.ex?(d.ex==='HOSE'?'HSX':d.ex):'HSX', isIdx=_isIdx(sym);
-  const rowLim=$('ts-ceil')?.closest('.ts-row'),rowVal=$('ts-val-str')?.closest('.ts-row'),secDepth=$('ts-depth-body')?.closest('.ts-sec'),secActive=$('ts-bar-bu')?.closest('.ts-sec'),rowFRow=$('ts-f-buy')?.closest('.ts-row'),secFund=$('ts-sec-fund');
-  if(rowLim)rowLim.style.display=isIdx?'none':'';if(rowVal)rowVal.style.display=isIdx?'none':'';if(secDepth)secDepth.style.display=isIdx?'none':'';if(secActive)secActive.style.display=isIdx?'none':'';if(rowFRow)rowFRow.style.display='';if(secFund)secFund.style.display=isIdx?'none':'';if(!isIdx&&sym)_updateStockFund(sym);
+  const rowLim=$('ts-ceil')?.closest('.ts-row'),rowVal=$('ts-val-str')?.closest('.ts-row'),secDepth=$('ts-depth-body')?.closest('.ts-sec'),secActive=$('ts-bar-bu')?.closest('.ts-sec'),rowFRow=$('ts-f-buy')?.closest('.ts-row'),secFund=$('ts-sec-fund'),secBl=$('ts-sec-bl');
+  if(rowLim)rowLim.style.display=isIdx?'none':'';if(rowVal)rowVal.style.display=isIdx?'none':'';if(secDepth)secDepth.style.display=isIdx?'none':'';if(secActive)secActive.style.display=isIdx?'none':'';if(rowFRow)rowFRow.style.display='';if(secFund)secFund.style.display=isIdx?'none':'';if(secBl)secBl.style.display=isIdx?'none':'';if(!isIdx&&sym)_updateStockFund(sym);
   const nameEl=$('ts-name'), subEl=$('ts-sub'), pEl=$('ts-price'), chgEl=$('ts-chg');
   if(nameEl&&(nameEl.dataset.s!==sym||nameEl.textContent!==name)){
     nameEl.dataset.s=sym;nameEl.textContent=name;nameEl.title=name;nameEl.classList.remove('scrolling');nameEl.style.removeProperty('--ts-scroll');
@@ -9836,7 +9836,7 @@ function _toggleTradeSidebar(){
   localStorage.setItem('dashboard_trade_sidebar',on?'1':'0');_liteApplyChartSizes();resizeLiteDrawCanvas();redrawLiteDrawings();
   if(on)_updateTradeSidebar(window._lastHmapData?.[_liteSymbol]);
 }
-DOM.tsToggleBtn?.addEventListener('click',e=>{e.stopPropagation();_toggleTradeSidebar();});
+DOM.tsToggleBtn?.addEventListener('click',e=>{e.stopPropagation();_toggleTradeSidebar();});$('ts-bl-toggle')?.addEventListener('click',()=>{const b=$('ts-bl-body'),a=$('ts-bl-arrow');if(!b)return;const open=b.style.display==='none';b.style.display=open?'block':'none';if(a)a.textContent=open?'▼':'▶';});
 if(localStorage.getItem('dashboard_trade_sidebar')==='1'){DOM.tsSidebar.classList.add('on');DOM.liteChartFrame.classList.add('trade-sidebar-on');DOM.tsToggleBtn.classList.add('on');if(window._lastHmapData?.[_liteSymbol])_updateTradeSidebar(window._lastHmapData[_liteSymbol]);}
 function _updateVietstockIframeIfActive(sym){
   if(!DOM.liteChartFrame.classList.contains('vietstock-mode'))return;
