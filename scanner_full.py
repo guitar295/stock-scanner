@@ -44,6 +44,7 @@ from dashboard_server import (
     record_price_alert_event,
     warm_market_health_cache,
     invalidate_rs_cache,
+    invalidate_signal_cache,
     warm_rs_cache,
     load_persisted_caches,
     warm_stock_info_cache,
@@ -1353,6 +1354,28 @@ def load_history_for_symbol(symbol: str):
             else: print(f"    ❌ Load history {symbol}: {e}")
     return None
 
+def _reconcile_signal_state_with_cache():
+    """Xóa state tín hiệu cũ trên RAM/đĩa nếu history_cache đã cập nhật sang phiên mới hơn."""
+    g = globals()
+    sess = g.get('signal_session_date')
+    if sess is None:
+        return
+    today_vn = datetime.now(TZ_VN).date()
+    with cache_lock:
+        dates = [history_cache[s].index[-1].date() for s in ("VNINDEX", "VN30", "HPG", "FPT", "SSI")
+                 if s in history_cache and history_cache[s] is not None and len(history_cache[s]) > 0]
+        if not dates:
+            dates = [df.index[-1].date() for df in history_cache.values() if df is not None and len(df) > 0]
+    valid = [d for d in dates if d <= today_vn]
+    latest_date = max(valid) if valid else None
+    if latest_date and latest_date > sess:
+        for k in ('alerted_today', 'momentum_today', 'attent_today', 'breakvol_today'):
+            if isinstance(g.get(k), dict): g[k].clear()
+        g['signal_session_date'] = latest_date
+        _save_signal_state(g.get('alerted_today', {}), g.get('momentum_today', {}), latest_date, g.get('attent_today', {}), g.get('breakvol_today', {}))
+        invalidate_signal_cache()
+        print(f"🧹 [Phiên mới {latest_date.strftime('%d/%m/%Y')}] Đã xóa tín hiệu cũ (phiên {sess.strftime('%d/%m/%Y')}) sau khi nạp history_cache.")
+
 def build_history_cache(symbols: list, current_date: date):
     ts = datetime.now(TZ_VN).strftime('%H:%M:%S')
     print(f"\n🌐 [{ts}] Nạp cache lịch sử {len(symbols)} mã [DChart đa luồng]...")
@@ -1374,6 +1397,7 @@ def build_history_cache(symbols: list, current_date: date):
     invalidate_rs_cache()
     warm_rs_cache()
     warm_market_health_cache()
+    _reconcile_signal_state_with_cache()
     threading.Thread(target=warm_stock_info_cache, args=(symbols_to_rs,), daemon=True).start()
     export_market_bundle(history_cache, cache_lock)
     ts = datetime.now(TZ_VN).strftime('%H:%M:%S')
@@ -2357,6 +2381,7 @@ def run_scan_cycle(symbols: list, now_time: int, alerted_today: dict, momentum_t
     else:
         source_tag = "[SSI 100%]"
 
+    _reconcile_signal_state_with_cache()
     for symbol in all_cached_keys:
         try:
             with cache_lock: 
@@ -3320,6 +3345,7 @@ if __name__ == '__main__':
                 breakvol_today.clear()
                 signal_session_date = current_date
                 _save_signal_state(alerted_today, momentum_today, signal_session_date, attent_today, breakvol_today)
+                invalidate_signal_cache()
                 print(f"🌅 [{ts}] Phiên giao dịch mới {current_date.strftime('%d/%m/%Y')} — Reset danh sách tín hiệu đã gửi.")
 
             with cache_lock:

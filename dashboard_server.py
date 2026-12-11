@@ -573,7 +573,7 @@ def api_proprietary_flow():
 
 def _save_stock_info_to_disk():
     try:
-        tmp = _STOCK_INFO_CACHE_FILE + ".tmp"; os.makedirs(os.path.dirname(_STOCK_INFO_CACHE_FILE), exist_ok=True); (open(tmp, "w", encoding="utf-8").write(json.dumps({"version": 3, "date": _stock_info_cache.get("date"), "bl_month": _stock_info_cache.get("bl_month"), "updated_at": datetime.now(TZ_VN).strftime('%Y-%m-%d %H:%M:%S'), "symbols": _stock_info_cache.get("symbols", {})}, ensure_ascii=False)))
+        tmp = _STOCK_INFO_CACHE_FILE + ".tmp"; os.makedirs(os.path.dirname(_STOCK_INFO_CACHE_FILE), exist_ok=True); (open(tmp, "w", encoding="utf-8").write(json.dumps({"version": 4, "date": _stock_info_cache.get("date"), "bl_month": _stock_info_cache.get("bl_month"), "updated_at": datetime.now(TZ_VN).strftime('%Y-%m-%d %H:%M:%S'), "symbols": _stock_info_cache.get("symbols", {})}, ensure_ascii=False)))
         os.replace(tmp, _STOCK_INFO_CACHE_FILE)
     except Exception as e: print(f"  [Dashboard] ⚠️  Lưu STOCK_INFO cache xuống đĩa lỗi: {e}")
 
@@ -581,12 +581,13 @@ def _load_stock_info_from_disk():
     try:
         if not os.path.isfile(_STOCK_INFO_CACHE_FILE): return
         with open(_STOCK_INFO_CACHE_FILE, "r", encoding="utf-8") as f: saved = json.load(f)
-        if isinstance(saved, dict) and saved.get("version") == 3 and saved.get("symbols"):
+        if isinstance(saved, dict) and saved.get("version") == 4 and saved.get("symbols"):
             with _stock_info_lock: _stock_info_cache["date"], _stock_info_cache["bl_month"], _stock_info_cache["symbols"] = saved.get("date"), saved.get("bl_month"), saved.get("symbols", {})
             d_str = saved.get("date") or ""; print(f"  [Dashboard] ✅ Nạp lại STOCK_INFO cache từ đĩa: {len(saved['symbols'])} mã" + (f" (phiên {d_str})" if d_str else "") + ".")
     except Exception as e: print(f"  [Dashboard] ⚠️  Nạp STOCK_INFO cache từ đĩa lỗi: {e}")
 
-_VND_RATIO_LIST = "MARKETCAP,PRICE_TO_EARNINGS,PRICE_TO_BOOK,EPS_TR,DIVIDEND_YIELD,ROAE_TR_AVG5Q,ROAA_TR_AVG5Q,NET_MARGIN_TR,BETA,FREEFLOAT,FOREIGN_OWNERSHIP"
+_VND_DAILY_RATIOS = "MARKETCAP,PRICE_TO_EARNINGS,PRICE_TO_BOOK,BETA,FREEFLOAT,FOREIGN_OWNERSHIP"
+_VND_QUARTER_RATIOS = "EPS_TR,ROAE_TR_AVG5Q,ROAA_TR_AVG5Q,NET_MARGIN_TR"
 def _fetch_single_stock_info(sym, need_bl=False):
     bl_text = ""
     if need_bl:
@@ -599,7 +600,7 @@ def _fetch_single_stock_info(sym, need_bl=False):
     for att in range(2):
         try:
             time.sleep(0.08 if att == 0 else 0.35); rf = _vnd_fetch_json(f"{VND_BASE}/foreigns?q=code:{sym}&sort=tradingDate:desc&size=15").get("data", [])
-            rr = _vnd_fetch_json(f"{VND_BASE}/ratios?q=code:{sym}~ratioCode:{_VND_RATIO_LIST}&sort=reportDate:desc&size=200").get("data", []); f10d = [{"date": str(r.get("tradingDate") or ""), "netVal": float(r.get("netVal") or 0.0), "buyVal": float(r.get("buyVal") or r.get("buyingVal") or 0.0), "sellVal": float(r.get("sellVal") or r.get("sellingVal") or 0.0)} for r in reversed(rf)]; rm = {}
+            rr = _vnd_fetch_json(f"{VND_BASE}/ratios?q=code:{sym}~ratioCode:{_VND_DAILY_RATIOS}&sort=reportDate:desc&size=30").get("data", []) + _vnd_fetch_json(f"{VND_BASE}/ratios?q=code:{sym}~ratioCode:{_VND_QUARTER_RATIOS}&sort=reportDate:desc&size=16").get("data", []); f10d = [{"date": str(r.get("tradingDate") or ""), "netVal": float(r.get("netVal") or 0.0), "buyVal": float(r.get("buyVal") or r.get("buyingVal") or 0.0), "sellVal": float(r.get("sellVal") or r.get("sellingVal") or 0.0)} for r in reversed(rf)]; rm = {}
             for it in rr:
                 c = it.get("ratioCode")
                 if c and c not in rm and it.get("value") is not None:
@@ -644,7 +645,8 @@ def api_stock_info(symbol):
         already = sym in _stock_info_fetching; (None if already else _stock_info_fetching.add(sym))
     if already:
         for _ in range(25):
-            time.sleep(0.1); cached = _stock_info_cache.get("symbols", {}).get(sym)
+            time.sleep(0.1)
+            with _stock_info_lock: cached = _stock_info_cache.get("symbols", {}).get(sym)
             if cached and "beta" in cached.get("ratios", {}): return jsonify({"ok": True, "symbol": sym, "ratios": cached.get("ratios", {}), "foreign_10d": cached.get("foreign_10d", []), "bl": cached.get("bl", "")})
         return jsonify({"ok": False, "symbol": sym, "ratios": {}, "foreign_10d": [], "bl": ""})
     try: info = _fetch_single_stock_info(sym, need_bl=True)
@@ -1171,6 +1173,10 @@ def _attach_rs_payload(payload: dict, symbol: str) -> dict:
 
 _sig_cache, _sig_lock = {"ts": 0, "data": {}}, threading.Lock()
 
+def invalidate_signal_cache():
+    with _sig_lock:
+        _sig_cache["ts"], _sig_cache["data"] = 0, {}
+
 @app.route("/api/signals")
 def api_signals():
     now = time.time()
@@ -1239,6 +1245,7 @@ def api_signals():
         "breakvol_count": len(breakvol_result),
         "updated_at": datetime.now(TZ_VN).strftime("%H:%M:%S"),
         "session_date": session_date.strftime("%d/%m/%Y") if session_date else None,
+        "session_date_iso": session_date.strftime("%Y-%m-%d") if session_date else None,
         "session_stale": session_stale,
     }
     _sig_cache["data"], _sig_cache["ts"] = payload, time.time()
@@ -1878,6 +1885,8 @@ def fetch_chart_candles(symbol, tf="1D", limit=800, before_date=None):
             
             fn = _calc_signals_fn or _default_calc_signals
             signal_info, history_signals = fn(shared_df)
+            if isinstance(signal_info, dict) and final_bars:
+                signal_info = {**signal_info, "date": str(final_bars[-1]["time"])}
         except Exception:
             pass
 
@@ -4940,9 +4949,15 @@ function _liteUpdateCompareBadge(){
   const psW=_liteChart?.priceScale('right')?.width()||80,sbW=(DOM.liteChartFrame?.classList.contains('trade-sidebar-on')&&DOM.tsSidebar?.classList.contains('on'))?(DOM.tsSidebar.offsetWidth||250):0,col=_liteIndColors.compare||'#f59b00';DOM.liteCompareBadge.style.background=col;DOM.liteCompareBadge.innerHTML=`<span style="position:absolute;right:100%;top:0;background:${col};padding:1px 0 1px 5px;border-radius:3px 0 0 3px">${_liteCompareSym}</span>:<span style="position:absolute;left:100%;top:0;background:${col};padding:1px 5px 1px 0;border-radius:0 3px 3px 0">${fmtLiteNum(last.value)}</span>`;DOM.liteCompareBadge.style.right=`${psW+sbW}px`;DOM.liteCompareBadge.style.top=`${Math.round(y-9)}px`;DOM.liteCompareBadge.style.display='block';
 }
 function _liteUpdateCompareLive(){if(!_liteChecked('compare')||!_liteCompareSeries||!_liteCompareData.length)return;const le=_getLiveEntry(_liteCompareSym||'VNINDEX');if(le?.price){const l=_liteCompareData[_liteCompareData.length-1];l.value=le.price;_liteCompareSeries.update(l);_liteUpdateCompareBadge();}}
-let _liteHistorySignals=[], _liteCurrentSignal=null;
+let _liteHistorySignals=[], _liteCurrentSignal=null, _liteChartApiSignal=null;
 const _getSig=s=>_sigTodayMap.get(s)||(window.parent!==window?window.parent?._sigTodayMap?.get(s):null);
 const _getLiveEntry=s=>((window._lastHmapData||{})[s])||(window.parent!==window?(window.parent?._lastHmapData||{})[s]:null);
+function _litePickValidSig(sym){
+  const s=_getSig(sym)||_liteChartApiSignal||null;
+  if(!s||s.state==='DEAD')return null;
+  const barDate=_liteData.length?liteTimeKey(_liteData[_liteData.length-1].time):'';
+  return(!s.date||!barDate||s.date===barDate)?s:null;
+}
 function _liteApplyBuySignal(sigOverride){
   if(!_liteCandle||!_liteData.length)return;
   if(sigOverride!==undefined)_liteCurrentSignal=sigOverride;
@@ -4956,7 +4971,7 @@ function _liteApplyBuySignal(sigOverride){
       const badgeEl=DOM.liteChartSignal.querySelector('.s-badge');
       if(badgeEl)arrowColor=getComputedStyle(badgeEl).color||arrowColor;
     }
-    _liteBuyArrowData={color:arrowColor};
+    _liteBuyArrowData={color:arrowColor,date:sig.date||null};
   }else{
     _liteBuyArrowData=null;
     if(DOM.liteChartSignal){DOM.liteChartSignal.classList.remove('on');DOM.liteChartSignal.innerHTML='';}
@@ -5757,6 +5772,7 @@ function _liteDrawBuyArrow(ctx){
   if(!_liteBuyArrowData||!_liteChart||!_liteCandle||!_liteData.length)return;
   // Đọc live nến cuối cùng tại thời điểm vẽ (không lưu sẵn) — mũi tên luôn bám đúng tâm nến hiện tại.
   const lastBar=_liteData[_liteData.length-1];
+  if(_liteBuyArrowData.date&&liteTimeKey(lastBar.time)!==_liteBuyArrowData.date)return;
   const{color}=_liteBuyArrowData;
   const x=_liteTimeToX(lastBar.time),yLow=_litePriceToY(lastBar.low);
   if(x===null||yLow===null)return;
@@ -7114,9 +7130,8 @@ function _liteApplyChartPayload(j,s,skipPopoutSync){
   updateLiteBigPrice(_liteData[_liteData.length-1]);
   if(!j.is_global&&!_liteVolForecast)_liteFetchVolForecast(_liteSymbol);
   _liteHistorySignals=j.history_signals||[];
-  const curSig=_getSig(s)||j.signal||null;
-  _liteCurrentSignal=curSig&&curSig.state!=='DEAD'?curSig:null;
-  _liteApplyBuySignal(_liteCurrentSignal);
+  _liteChartApiSignal=j.signal||null;
+  _liteApplyBuySignal(_litePickValidSig(s));
   window._liteChartCurrentSymbol=s;loadLiteDrawings();resizeLiteDrawCanvas();if(DOM.tsSidebar?.classList.contains('on'))_updateTradeSidebar(window._lastHmapData?.[s]);
 }
 
@@ -7136,7 +7151,7 @@ async function loadLiteChart(sym='FPT',retry=LITE_CHART_RETRY_MAX,skipPopoutSync
     return;
   }
   _liteChartLoading=true;
-  _liteBuyArrowData=null;_liteHoverBar=null;
+  _liteBuyArrowData=null;_liteHoverBar=null;_liteChartApiSignal=null;
   if(_liteDrawCtx&&DOM.liteChart)_liteDrawCtx.clearRect(0,0,DOM.liteChart.clientWidth,DOM.liteChart.clientHeight);
 
   const tf=_liteTf||'1D',mb=_marketBundle||(window.parent!==window?window.parent?._marketBundle:null);
@@ -7233,7 +7248,7 @@ async function _liteQuietRefreshChart(){
   const sym=_liteSymbol,tf=_liteTf;
   _liteQuietRefreshing=true;
   try{
-    const curSig=_getSig(sym);if(curSig)_liteApplyBuySignal(curSig.state!=='DEAD'?curSig:null);
+    _liteApplyBuySignal(_litePickValidSig(sym));
 
     const r=await fetch('/api/lightweight_chart/'+encodeURIComponent(sym)+'?tf='+encodeURIComponent(tf)+'&limit=10&nocache=1');
     if(!r.ok)return;
@@ -7283,9 +7298,8 @@ async function _liteQuietRefreshChart(){
     if(j.vol_forecast){_liteVolForecast=j.vol_forecast;}else if(!j.is_global){_liteFetchVolForecast(sym);}
     _liteUpdateCompareLive();
     if(j.history_signals&&j.history_signals.length)_liteHistorySignals=j.history_signals;
-    const sigLive=_getSig(sym)||j.signal||null;
-    _liteCurrentSignal=sigLive&&sigLive.state!=='DEAD'?sigLive:null;
-    _liteApplyBuySignal(_liteCurrentSignal);
+    _liteChartApiSignal=j.signal||null;
+    _liteApplyBuySignal(_litePickValidSig(sym));redrawLiteDrawings();
   }catch(e){
   }finally{
     _liteQuietRefreshing=false;
@@ -8971,10 +8985,10 @@ async function fetchSigs(retryCount=0){
     DOM.sigMeta.textContent=j.session_stale&&j.session_date
       ?`Phiên gần nhất ${j.session_date} (chưa có phiên mới) • ${j.count} tín hiệu • ${j.momentum_count||0} động lượng`
       :`Cập nhật ${j.updated_at} • ${j.count} tín hiệu • ${j.momentum_count||0} động lượng`;
-    _sigTodayMap=new Map((j.signals||[]).map(s=>[s.symbol,s]));
+    const sigIso=j.session_date_iso||null;
+    _sigTodayMap=new Map((j.signals||[]).map(s=>[s.symbol,{...s,date:sigIso}]));
     window._sigTodayMap=_sigTodayMap;
-    const _curSigNow=_getSig(_liteSymbol);
-    if(_curSigNow){_liteApplyBuySignal(_curSigNow.state!=='DEAD'?_curSigNow:null);redrawLiteDrawings();}
+    _liteApplyBuySignal(_litePickValidSig(_liteSymbol));redrawLiteDrawings();
     const momentum=j.momentum||[];
     const strength=j.strength||[];
     _lastStrengthRows=strength;
@@ -9007,8 +9021,8 @@ async function fetchSigs(retryCount=0){
     }
     _isSignalsInitialized=true;
 
-    if(!j.signals.length){DOM.sigList.innerHTML='<div class="empty"><div class="big">💤</div><div>Chưa có tín hiệu nào hôm nay</div></div>';return;}
-    DOM.sigList.innerHTML=j.signals.map(s=>`<div class="sig-row" data-sym="${s.symbol}"><span class="s-emoji">${s.emoji}</span><span class="s-sym">${s.symbol}</span><span class="s-type" style="color:${s.pct>=0?'#0e9f6e':'#e02424'}">${s.pct!=null?(s.pct>=0?'+':'')+Number(s.pct).toFixed(1)+'%':'—'}</span>${rsBadge(s.rs)}<span class="s-badge-slot"><span class="s-badge ${BADGE_MAP[s.signal]||'b-MACROSS'}">${signalLabel(s.signal)}</span></span></div>`).join('');
+    if(!j.signals.length) DOM.sigList.innerHTML='<div class="empty"><div class="big">💤</div><div>Chưa có tín hiệu nào hôm nay</div></div>';
+    else DOM.sigList.innerHTML=j.signals.map(s=>`<div class="sig-row" data-sym="${s.symbol}"><span class="s-emoji">${s.emoji}</span><span class="s-sym">${s.symbol}</span><span class="s-type" style="color:${s.pct>=0?'#0e9f6e':'#e02424'}">${s.pct!=null?(s.pct>=0?'+':'')+Number(s.pct).toFixed(1)+'%':'—'}</span>${rsBadge(s.rs)}<span class="s-badge-slot"><span class="s-badge ${BADGE_MAP[s.signal]||'b-MACROSS'}">${signalLabel(s.signal)}</span></span></div>`).join('');
     if(DOM.lgSidebar&&DOM.lgSidebar.classList.contains('on'))_lgRenderList();
   }catch(e){
     if(retryCount < 8){
