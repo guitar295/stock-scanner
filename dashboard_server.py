@@ -151,11 +151,9 @@ else:
     _DASHBOARD_DATA_DIR = _DEFAULT_DATA_DIR
 os.makedirs(_DASHBOARD_DATA_DIR, exist_ok=True)
 
-_RS_CACHE_DIR = _DASHBOARD_DATA_DIR
 _RS_SCORE_CACHE_FILE = os.environ.get("RS_SCORE_CACHE_FILE", os.path.join(_DASHBOARD_DATA_DIR, "rs_score_cache.json"))
 _MARKET_HEALTH_CACHE_FILE = os.environ.get("MARKET_HEALTH_CACHE_FILE", os.path.join(_DASHBOARD_DATA_DIR, "market_health.json"))
 _HEATMAP_CACHE_FILE = os.path.join(_DASHBOARD_DATA_DIR, "heatmap.json")
-_MARKET_BUNDLE_FILE = os.path.join(_DASHBOARD_DATA_DIR, "market_bundle.json")
 _STOCK_INFO_CACHE_FILE = os.path.join(_DASHBOARD_DATA_DIR, "stock_info_cache.json")
 _stock_info_cache: dict = {"date": None, "symbols": {}}
 _stock_info_lock, _stock_info_fetching = threading.Lock(), set()
@@ -675,6 +673,254 @@ def api_stock_foreign_10d(symbol):
         with (_vnd_lock if is_idx else _stock_info_lock): (_vnd_cache.__setitem__(ck, {"data": out, "ts": now}) if is_idx else _stock_info_cache.setdefault("symbols", {}).setdefault(sym, {}).__setitem__("foreign_10d", out))
         return jsonify({"data": out})
     except Exception: return jsonify({"data": []})
+
+# --- MARKET NEWS (VNDirect + CafeF + RSS — cụm độc lập) ---
+from concurrent.futures import ThreadPoolExecutor as _NewsPool
+from email.utils import parsedate_to_datetime as _news_rfc2822
+from urllib.parse import urljoin as _news_urljoin, urlparse as _news_urlparse
+import html as _html_mod, ipaddress, socket
+
+_NEWS_TTL = 180
+_NEWS_RSS_SOURCES = (
+    ("cafef_stock", "CafeF", "https://cafef.vn/thi-truong-chung-khoan.rss", "corporate"), ("cafef_corp", "CafeF", "https://cafef.vn/doanh-nghiep.rss", "corporate"),
+    ("cafef_macro", "CafeF", "https://cafef.vn/vi-mo-dau-tu.rss", "macro"), ("vneco_stock", "VnEconomy", "https://vneconomy.vn/chung-khoan.rss", "corporate"),
+    ("vs_stock", "Vietstock", "https://vietstock.vn/830/chung-khoan/co-phieu.rss", "corporate"), ("vs_earn", "Vietstock", "https://vietstock.vn/737/doanh-nghiep/hoat-dong-kinh-doanh.rss", "earnings"),
+    ("vs_div", "Vietstock", "https://vietstock.vn/738/doanh-nghiep/co-tuc.rss", "dividends"), ("vs_macro", "Vietstock", "https://vietstock.vn/761/kinh-te/vi-mo.rss", "macro"),
+    ("vs_global", "Vietstock", "https://vietstock.vn/773/the-gioi/chung-khoan-the-gioi.rss", "macro"), ("vne_biz", "VnExpress", "https://vnexpress.net/rss/kinh-doanh.rss", "macro"),
+)
+_NEWS_STOP = frozenset({"USD","VND","EUR","JPY","CNY","GDP","CPI","PMI","FDI","ODA","FED","FOMC","ECB","BOJ","IMF","WTO","OPEC","NHNN","UBCK","VSDC","HOSE","HNX","UPCOM","VN30","HNX30","CTCP","TNHH","HDQT","DHCD","BCTC","KQKD","GDKHQ","IPO","ETF","M&A","ESG","ROE","ROA","EPS","PER","NAV","CEO","CFO","CTO","COO","HCM","VNA","TVN","VIP","PRO","HOT","TOP","MAX","MIN","BUY","SELL","HOLD","TANG","GIAM","VIET","NAM","QUOC","NHAT","HAN","ANH","PHAP","DUC","NGA","CHU","TICH","TONG","DOC","NGAN","HANG","BAO","CAO","CONG","THONG","TIN","MOI","NGAY","THANG","DOT","MUC","PHAT","HANH","LAI","VON"})
+_NEWS_VNE_RE = re.compile(r"chứng khoán|cổ phiếu|vn-?index|khối ngoại|cổ tức|lợi nhuận|ngân hàng|lãi suất|tỷ giá|usd|fed|vàng|dầu|trái phiếu|gdp|cpi|lạm phát|fdi|doanh thu|tập đoàn", re.I)
+_NEWS_CATS = (
+    ("dividends", re.compile(r"cổ tức|chốt quyền|gdkhq|đăng ký cuối cùng|tạm ứng tiền|thưởng cổ phiếu|chia thưởng|quyền mua", re.I)),
+    ("earnings", re.compile(r"bctc|báo cáo tài chính|lợi nhuận|doanh thu|lãi ròng|lãi sau thuế|lãi trước thuế|kqkd|kết quả kinh doanh|vượt kế hoạch|ước lãi|báo lãi|báo lỗ", re.I)),
+    ("macro", re.compile(r"lãi suất|ngân hàng nhà nước|nhnn|tỷ giá|lạm phát|cpi|gdp|fdi|trái phiếu|omo|tín phiếu|fed|fomc|phố wall|dow jones|s&p 500|nasdaq|giá vàng|giá dầu|vĩ mô|thuế quan", re.I)),
+)
+_NEWS_POS_RE = re.compile(r"tăng mạnh|tăng vọt|bứt phá|kỷ lục|mua ròng|gom mạnh|lãi lớn|lãi kỷ lục|khởi sắc|tích cực|hồi phục|vượt đỉnh|tăng trần|kịch trần|vượt kế hoạch|đột biến|hạ nhiệt", re.I)
+_NEWS_NEG_RE = re.compile(r"giảm mạnh|lao dốc|bán ròng|xả mạnh|thua lỗ|báo lỗ|bị phạt|xử phạt|cảnh báo|hủy niêm yết|giảm sàn|nằm sàn|suy giảm|đình chỉ", re.I)
+_NEWS_VN_CH_RE = re.compile(r"[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]", re.I)
+_NEWS_TAG_RE, _NEWS_SP_RE, _NEWS_SYM_RE, _NEWS_NORM_RE = re.compile(r"<[^>]+>"), re.compile(r"\s+"), re.compile(r"\b[A-Z][A-Z0-9]{2,3}\b"), re.compile(r"[^\w]+", re.U)
+_NEWS_VNDT_RE = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{2,4})(?:\s+(\d{1,2}):(\d{1,2}))?")
+_news_rss_cache, _news_sym_cache, _news_art_cache, _news_inflight, _news_lock = {}, {}, {}, {}, threading.Lock()
+
+def _news_lru_get(cache: dict, key: str, ttl: int):
+    with _news_lock:
+        c = cache.get(key)
+        return c["data"] if c and time.time() - c["ts"] < ttl else None
+
+def _news_lru_set(cache: dict, key: str, data, keep: int = 20):
+    with _news_lock:
+        cache[key] = {"ts": time.time(), "data": data}
+        if len(cache) > keep + 5:
+            for k in sorted(cache, key=lambda x: cache[x]["ts"])[:-keep]: cache.pop(k, None)
+
+def _news_clean(raw: str) -> str:
+    if not raw: return ""
+    s = re.sub(r"<!\[CDATA\[([\s\S]*?)\]\]>", r"\1", str(raw), flags=re.I)
+    return _NEWS_SP_RE.sub(" ", _html_mod.unescape(_NEWS_TAG_RE.sub(" ", s))).strip()
+
+def _news_http(url: str, timeout: float = 4.2, params=None, headers=None) -> str:
+    try:
+        r = requests.get(url, params=params, headers={"User-Agent": "Mozilla/5.0", **(headers or {})}, timeout=timeout)
+        return r.content.decode("utf-8", "replace") if r.status_code == 200 and r.content else ""
+    except Exception: return ""
+
+def _news_parse_dt(raw: str):
+    s, dt = _news_clean(raw), None
+    if not s: return None
+    m = _NEWS_VNDT_RE.match(s)
+    if m:
+        try: dt = TZ_VN.localize(datetime((int(m.group(3)) + 2000 if int(m.group(3)) < 100 else int(m.group(3))), int(m.group(2)), int(m.group(1)), int(m.group(4) or 8), int(m.group(5) or 0)))
+        except Exception: return None
+    else:
+        for fn in (lambda x: datetime.fromisoformat(x.replace("Z", "+00:00")), _news_rfc2822):
+            try:
+                dt = fn(s); dt = TZ_VN.localize(dt) if dt.tzinfo is None else dt.astimezone(TZ_VN); break
+            except Exception: dt = None
+    if not dt or not (2020 <= dt.year <= 2100): return None
+    ts = int(dt.timestamp() * 1000)
+    return (ts, dt.strftime("%H:%M %d/%m")) if ts <= int(time.time() * 1000) + 900_000 else None
+
+def _news_meta(title: str, summ: str, def_cat: str):
+    txt = f"{title} {summ}"
+    cat = next((k for k, rx in _NEWS_CATS if rx.search(txt)), def_cat or "corporate")
+    pos, neg = len(_NEWS_POS_RE.findall(txt)), len(_NEWS_NEG_RE.findall(txt))
+    return cat, ("pos" if pos > neg else ("neg" if neg > pos else "neu"))
+
+def _news_extract_syms(text: str, valid_set: set, primary: str = "") -> list:
+    out = [tk for tk in dict.fromkeys(_NEWS_SYM_RE.findall(text or "")) if tk not in _NEWS_STOP and ((tk in valid_set) if valid_set else (len(tk) == 3 and tk.isalpha()))][:4]
+    if primary and primary not in out and primary.upper() in (text or "").upper(): out = ([primary] + out)[:4]
+    return out
+
+def _news_tag(blk: str, pat: str) -> str:
+    m = re.search(pat, blk, re.I)
+    return m.group(1) if m else ""
+
+def _news_fetch_rss_one(src, valid_set: set, now_ms: int) -> list:
+    sid, sname, url, def_cat = src
+    txt = _news_http(url, 4.2, headers={"Accept": "application/xml,text/xml,*/*"})
+    out = []
+    for m in re.finditer(r"<item\b[^>]*>([\s\S]*?)</item>", txt, re.I):
+        blk = m.group(1)
+        title, link = _news_clean(_news_tag(blk, r"<title[^>]*>([\s\S]*?)</title>")), _news_clean(_news_tag(blk, r"<(?:link|guid)[^>]*>([\s\S]*?)</(?:link|guid)>"))
+        if len(title) < 12 or not link.startswith("http"): continue
+        summ = _news_clean(_news_tag(blk, r"<description[^>]*>([\s\S]*?)</description>"))
+        if sid == "vne_biz" and not _NEWS_VNE_RE.search(f"{title} {summ}"): continue
+        pt = _news_parse_dt(_news_tag(blk, r"<(?:pubDate|dc:date)[^>]*>([\s\S]*?)</(?:pubDate|dc:date)>"))
+        if not pt or now_ms - pt[0] > 7 * 86400_000: continue
+        cat, sent = _news_meta(title, summ[:180], def_cat)
+        out.append({"title": title, "summary": "" if summ == title else summ[:180], "url": link, "src": sname, "ts": pt[0], "time": pt[1], "cat": cat, "sent": sent, "syms": _news_extract_syms(f"{title} {summ[:180]}", valid_set)})
+        if len(out) >= 18: break
+    return out
+
+def _news_fetch_cafef_sym(sym: str, now_ms: int) -> list:
+    out = []
+    for tp, sz, dcat, days in ((2, 12, "corporate", 21), (1, 8, "dividends", 45)):
+        html = _news_http(f"https://cafef.vn/du-lieu/Ajax/Events_RelatedNews_New.aspx?symbol={sym}&floorID=0&configID={0 if tp == 2 else 1}&PageIndex=1&PageSize={sz}&Type={tp}", 3.8)
+        for m in re.finditer(r"<li\b[^>]*>([\s\S]*?)</li>", html, re.I):
+            tm, am = re.search(r'<span[^>]*class=["\']timeTitle["\'][^>]*>([\s\S]*?)</span>', m.group(1), re.I), re.search(r'<a[^>]*href=["\']([^"\']+)["\'][^>]*>([\s\S]*?)</a>', m.group(1), re.I)
+            if not tm or not am: continue
+            title, href, pt = _news_clean(am.group(2)), _html_mod.unescape(am.group(1)).strip(), _news_parse_dt(tm.group(1))
+            if len(title) < 8 or not pt or now_ms - pt[0] > days * 86400_000: continue
+            cat, sent = _news_meta(title, "", dcat)
+            out.append({"title": title, "summary": "", "url": href if href.startswith("http") else f"https://cafef.vn{'' if href.startswith('/') else '/'}{href}", "src": "CafeF", "ts": pt[0], "time": pt[1], "cat": cat, "sent": sent, "syms": [sym]})
+    return out
+
+def _news_fetch_vnd_sym(sym: str) -> list:
+    raw = _news_http(f"{VND_BASE}/news", 4.0, params={"q": f"tagCodes:{sym}", "size": 15, "sort": "newsDate:desc~newsTime:desc"}, headers={"Origin": "https://dstock.vndirect.com.vn", "Referer": "https://dstock.vndirect.com.vn/"})
+    try: rows = json.loads(raw).get("data", []) if raw else []
+    except Exception: return []
+    out = []
+    for it in rows:
+        title, url, pt = _news_clean(it.get("newsTitle") or ""), (it.get("newsUrl") or "").strip(), _news_parse_dt(f"{(it.get('newsDate') or '').strip()}T{(it.get('newsTime') or '08:00:00').strip()}")
+        if len(title) < 8 or not url.startswith("http") or not pt: continue
+        if not _NEWS_VN_CH_RE.search(title) and len(title.split()) >= 5: continue
+        summ = _news_clean(it.get("newsAbstract") or "")[:180]
+        ntyp = (it.get("newsType") or "").lower()
+        cat, sent = _news_meta(title, summ, "dividends" if "dividend" in ntyp or "right" in ntyp else ("earnings" if "financial" in ntyp or "earning" in ntyp else "corporate"))
+        rs = (it.get("newsSource") or "VNDirect").strip()
+        src = {"VNECONOMY": "VnEconomy", "VNDIRECT": "VNDirect", "CAFEF": "CafeF", "VIETSTOCK": "Vietstock", "VNEXPRESS": "VnExpress", "TAPCHICONGTHUONG": "Công Thương"}.get(rs.upper(), rs if rs and len(rs) <= 10 else "VNDirect")
+        out.append({"title": title, "summary": "" if summ == title else summ, "url": url, "src": src, "ts": pt[0], "time": pt[1], "cat": cat, "sent": sent, "syms": [sym]})
+    return out
+
+_NEWS_FILLER = frozenset({"về","việc","của","và","cho","với","từ","các","những","một","trong","tại","đến","trên","theo","vào","ra","đã","đang","sẽ","được","bị","có","là","thông","báo","cbtt","công","ty","cổ","phần","kèm","bản","ngày","mới"})
+
+def _news_toks(title: str) -> frozenset:
+    s = re.sub(r"^[A-Z0-9]{2,4}\s*[:\-]\s*", "", title or "")
+    s = re.sub(r"\bbt\b", "bất thường", re.sub(r"\b(đkcc|gdkhq)\b", "chotquyen", _NEWS_NORM_RE.sub(" ", s.lower())))
+    return frozenset(w for w in s.split() if w not in _NEWS_FILLER and len(w) > 1)
+
+def _news_dedup(items: list) -> list:
+    kept, seen = [], {}
+    for it in sorted(items, key=lambda x: x["ts"], reverse=True):
+        k, toks = _NEWS_NORM_RE.sub(" ", it["title"].lower()).strip()[:85], _news_toks(it["title"])
+        if not k: continue
+        prev = seen.get(k) or next((p for p, pt in kept if abs(it["ts"] - p["ts"]) <= 172_800_000 and len(toks) >= 4 and len(pt) >= 4 and len(toks & pt) >= 4 and len(toks & pt) / min(len(toks), len(pt)) >= 0.60), None)
+        if not prev:
+            c = dict(it); seen[k] = c; kept.append((c, toks))
+        else:
+            if len(it["summary"]) > len(prev["summary"]): prev["summary"] = it["summary"]
+            for s in it["syms"]:
+                if s not in prev["syms"] and len(prev["syms"]) < 4: prev["syms"].append(s)
+    return [p for p, _ in kept]
+
+def _news_collect(futs):
+    out = []
+    for f in futs:
+        try: out.extend(f.result(timeout=5))
+        except Exception: pass
+    return out
+
+def _get_market_news_payload(symbol: str = "", force: bool = False) -> dict:
+    """Lấy và lọc tin tức cho mã đang xem (VNDirect + CafeF + RSS) và toàn thị trường."""
+    sym = re.sub(r"[^A-Z0-9]", "", (symbol or "").upper().strip())
+    is_stock = bool(re.match(r"^[A-Z0-9]{3,4}$", sym) and sym not in _RS_EXCLUDE_SYMBOLS and "INDEX" not in sym)
+    ck = sym or "MARKET"
+    if cached := _news_lru_get(_news_sym_cache, ck, 20 if force else _NEWS_TTL): return {**cached, "cached": True}
+    with _news_lock:
+        ev = _news_inflight.get(ck)
+        if owner := (ev is None): ev = _news_inflight[ck] = threading.Event()
+    if not owner:
+        ev.wait(timeout=8)
+        if cached := _news_lru_get(_news_sym_cache, ck, _NEWS_TTL): return {**cached, "cached": True}
+    try:
+        with _heatmap_lock: h_syms = set(_heatmap_cache.get("data", {}).keys())
+        with _stock_info_lock: si_syms = set(_stock_info_cache.get("symbols", {}).keys())
+        valid_set, now_ms = (h_syms | si_syms) - _RS_EXCLUDE_SYMBOLS, int(time.time() * 1000)
+        rss_items = _news_lru_get(_news_rss_cache, "all", 20 if force else _NEWS_TTL)
+        with _NewsPool(max_workers=12 if rss_items is None else 3) as ex:
+            rss_futs = [ex.submit(_news_fetch_rss_one, s, valid_set, now_ms) for s in _NEWS_RSS_SOURCES] if rss_items is None else []
+            sym_futs = [ex.submit(_news_fetch_cafef_sym, sym, now_ms), ex.submit(_news_fetch_vnd_sym, sym)] if is_stock else []
+            if rss_items is None:
+                rss_items = _news_dedup(_news_collect(rss_futs))
+                if rss_items: _news_lru_set(_news_rss_cache, "all", rss_items, 2)
+            sym_raw = _news_collect(sym_futs)
+        if is_stock: sym_items = _news_dedup(sym_raw + [it for it in rss_items if sym in it["syms"]])[:25]
+        elif sym in ("VNINDEX", "VN30"):
+            idx_rx = re.compile(r"vn-?index" if sym == "VNINDEX" else r"\bvn30\b", re.I)
+            sym_items = [it for it in rss_items if idx_rx.search(f"{it['title']} {it['summary']}")][:25]
+        else: sym_items = []
+        slim = lambda xs: [{k: it[k] for k in ("title", "url", "src", "ts", "time", "cat", "sent")} for it in xs]
+        payload = {"ok": True, "sym_items": slim(sym_items), "mkt_items": slim(rss_items[:80])}
+        _news_lru_set(_news_sym_cache, ck, payload, 20)
+        return payload
+    finally:
+        with _news_lock:
+            if done := _news_inflight.pop(ck, None): done.set()
+
+def _news_safe_url(u: str):
+    try:
+        p = _news_urlparse(u)
+        if p.scheme not in ("http", "https") or not p.hostname: return None
+        for sa in socket.getaddrinfo(p.hostname, None):
+            ip = ipaddress.ip_address(sa[4][0])
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved: return None
+        return p
+    except Exception: return None
+
+def _news_read_article(url: str, force_reader: bool = False) -> dict:
+    """Kiểm tra quyền nhúng iframe; nếu bị chặn (XFO/CSP) thì trích nội dung đọc gọn ngay."""
+    u = (url or "").strip()
+    p, ck = _news_safe_url(u), f"{int(force_reader)}:{u}"
+    if not p: return {"ok": False, "url": u}
+    if cached := _news_lru_get(_news_art_cache, ck, 600): return cached
+    def _ok(res): _news_lru_set(_news_art_cache, ck, res, 25); return res
+    try:
+        with requests.get(u, timeout=5.5, headers={"User-Agent": "Mozilla/5.0"}, stream=True) as r:
+            final_u = r.url or u
+            if r.status_code != 200 or not _news_safe_url(final_u): return {"ok": False, "url": u}
+            if "pdf" in (r.headers.get("Content-Type") or "").lower() or final_u.lower().split("?")[0].endswith(".pdf"):
+                return _ok({"ok": True, "kind": "pdf", "url": final_u})
+            xfo, csp = (r.headers.get("X-Frame-Options") or "").lower(), (r.headers.get("Content-Security-Policy") or "").lower()
+            fa_vals = next((d.split()[1:] for d in csp.split(";") if "frame-ancestors" in d), [])
+            blocked = any(k in xfo for k in ("deny", "sameorigin", "allow-from")) or (bool(fa_vals) and not any(t in ("*", "https:") for t in fa_vals))
+            if not force_reader and not blocked and not re.search(r"//([^/]+\.)?cafef\.vn/du-lieu/", final_u, re.I):
+                return _ok({"ok": True, "kind": "iframe", "url": final_u})
+            cleaned = re.sub(r"<(script|style|noscript|iframe|header|footer|nav|aside|svg)\b[^>]*>[\s\S]*?</\1>", " ", r.content.decode("utf-8", "replace"), flags=re.I)
+    except Exception: return {"ok": False, "url": u}
+    hm, tm = re.search(r"<h1[^>]*>([\s\S]*?)</h1>", cleaned, re.I), re.search(r"<title[^>]*>([\s\S]*?)</title>", cleaned, re.I)
+    title = _news_clean(hm.group(1) if hm else (tm.group(1) if tm else "Tin tức"))
+    if bm := re.search(r'id=["\']newscontent["\'][^>]*>([\s\S]*?)<div\s+id=["\']originSource["\']', cleaned, re.I):
+        if pdfs := re.findall(r'href=["\'](https?://[^"\']+\.pdf[^"\']*)["\']', bm.group(1), re.I):
+            return _ok({"ok": True, "kind": "pdf", "url": _html_mod.unescape(pdfs[0])})
+        body_html = bm.group(1)
+    else:
+        arts = [a for a in re.findall(r"<article\b[^>]*>([\s\S]*?)</article>", cleaned, re.I) if len(a.strip()) >= 80]
+        cm = None if arts else re.search(r'<[^>]+(?:class=["\'][^"\']*(?:fck_detail|contentdetail|detail-content|content-detail|post-content|article-body|cms-body)[^"\']*["\']|itemprop=["\']articleBody["\'])[^>]*>([\s\S]*)', cleaned, re.I)
+        body_html = max(arts, key=len) if arts else (cm.group(1) if cm else cleaned)
+    chunk = re.split(r'<div[^>]+class=["\'][^"\']*(?:box_tinlienquan|related|tags|comment|FileWrapper|footer-link|rel-category-posts)', body_html, maxsplit=1, flags=re.I)[0]
+    paras = [f"<{'h3' if m.group(1).lower() in ('h2','h3') else 'p'}>{_html_mod.escape(tx)}</{'h3' if m.group(1).lower() in ('h2','h3') else 'p'}>" for m in re.finditer(r"<(p|h2|h3)\b[^>]*>([\s\S]*?)</\1>", re.sub(r"<p[^>]*>\s*<p[^>]*>", "<p>", chunk, flags=re.I), re.I) if (tx := _news_clean(m.group(2))) and len(tx) >= 22 and tx != title and not re.match(r"^(xem thêm|theo dõi|bình luận|chia sẻ|nguồn:|>>)", tx, re.I)][:45]
+    if not paras:
+        paras = [f'<p><img src="{_html_mod.escape(_news_urljoin(u, _html_mod.unescape(src)))}" style="max-width:100%;height:auto;border-radius:6px"></p>' for src in re.findall(r'<img\b[^>]+src=["\']([^"\']+)["\']', chunk, re.I) if not re.search(r'logo|icon|avatar|ads|\.gif', src, re.I)][:8]
+    if not paras: return {"ok": False, "url": u}
+    doc = f'<!doctype html><html><head><meta charset="utf-8"><style>body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;max-width:680px;margin:0 auto;padding:18px 20px 32px;color:#0f172a;line-height:1.65;font-size:14px}}h1{{font-size:19px;line-height:1.35;margin:0 0 10px}}h3{{font-size:15px;margin:16px 0 6px}}p{{margin:0 0 11px;text-align:justify}}.src{{font-size:11.5px;color:#64748b;margin-bottom:14px;padding-bottom:10px;border-bottom:1px solid #e2e8f0}}</style></head><body><h1>{_html_mod.escape(title)}</h1><div class="src">{_html_mod.escape(p.hostname)} · Chế độ đọc gọn</div>{"".join(paras)}</body></html>'
+    return _ok({"ok": True, "title": title, "html": doc, "url": u})
+
+@app.route("/api/market_news")
+def api_market_news(): return jsonify(_get_market_news_payload(request.args.get("symbol", ""), request.args.get("force") == "1"))
+
+@app.route("/api/news_article")
+def api_news_article(): return jsonify(_news_read_article(request.args.get("url", ""), request.args.get("force") == "1"))
+# --- END MARKET NEWS ---
 
 
 _VPA_FLAG_COLOR = {1: "#254fcc", 2: "#00ffe5"}
@@ -1424,10 +1670,13 @@ def api_quote_extra():
     if need_fetch:
         try:
             vn = [s for s in need_fetch if s not in _GLOBAL_MAP]
+            gl = [s for s in need_fetch if s in _GLOBAL_MAP]
             fresh = (_extra_quote_fn(vn) if vn and _extra_quote_fn else {}) or {}
-            for s in [s for s in need_fetch if s in _GLOBAL_MAP]:
-                g = _fetch_global_chart(s, '1D', 2)
-                if g and g.get('candles'): fresh[s] = {'price': g['candles'][-1]['close'], 'pct': g['candles'][-1]['pct']}
+            if gl:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=min(len(gl), 7)) as ex:
+                    for s, g in zip(gl, ex.map(lambda k: _fetch_global_chart(k, '1D', 2), gl)):
+                        if g and g.get('candles'): fresh[s] = {'price': g['candles'][-1]['close'], 'pct': g['candles'][-1]['pct']}
             with _extra_quote_lock:
                 for s, v in fresh.items():
                     if isinstance(v, dict) and "price" in v and "pct" in v:
@@ -1569,8 +1818,8 @@ def _fetch_candle_raw_intraday(symbol, resolution="15", from_ts=0, to_ts=0):
 def _default_calc_signals(df):
     return None, []
 
-# --- GLOBAL ASSETS CHARTS (GOLD / BTC / DJI) ---
-_GLOBAL_MAP = {'GOLD': 'GC=F', 'GOL': 'GC=F', 'GOD': 'GC=F', 'XAU': 'GC=F', 'VANG': 'GC=F', 'BTC': 'BTC-USD', 'BITCOIN': 'BTC-USD', 'DJI': '^DJI', 'US30': '^DJI', 'DOWJONES': '^DJI'}
+# --- GLOBAL ASSETS CHARTS (GOLD / BTC / DJI / DXY / OIL) ---
+_GLOBAL_MAP = {'GOLD': 'GC=F', 'GOL': 'GC=F', 'GOD': 'GC=F', 'XAU': 'GC=F', 'VANG': 'GC=F', 'BTC': 'BTC-USD', 'BITCOIN': 'BTC-USD', 'DJI': '^DJI', 'US30': '^DJI', 'DOWJONES': '^DJI', 'DXY': 'DX-Y.NYB', 'WTI': 'CL=F', 'USOIL': 'CL=F', 'BRENT': 'BZ=F', 'UKOIL': 'BZ=F', 'USDVND': 'VND=X'}
 _global_cache_file = os.path.join(_DASHBOARD_DATA_DIR, "global_chart_cache.json")
 _global_cache, _global_lock = {}, threading.Lock()
 if os.path.exists(_global_cache_file):
@@ -1586,7 +1835,7 @@ def _save_global_cache_to_disk():
 def _fetch_global_chart(sym, tf='1D', limit=800, before_date=None):
     raw_sym = _GLOBAL_MAP.get(str(sym).upper().strip())
     if not raw_sym: return None
-    now, lim = time.time(), int(limit or 800)
+    now, lim = time.time(), max(1, int(limit or 800))
     with _global_lock:
         entry = _global_cache.get(raw_sym)
         has_data = bool(entry and entry.get('daily'))
@@ -1621,6 +1870,7 @@ def _fetch_global_chart(sym, tf='1D', limit=800, before_date=None):
     else: bars = raw_daily
     if before_date: bars = [b for b in bars if b['time'] < str(before_date)]
     has_more = len(bars) > lim
+    bars = bars[-(lim + 1):]
     candles, volume = [], []
     for i, b in enumerate(bars):
         pct = round(((b['close'] - bars[i-1]['close']) / bars[i-1]['close'] * 100), 2) if i > 0 else 0.0
@@ -2993,7 +3243,7 @@ footer{text-align:center;padding:9px;color:var(--muted);font-size:10px;border-to
 /* Cửa sổ CHART popout: ẩn hết dashboard, chỉ hiện panel CHART. Dùng html.chart-popout-mode
    (gắn ở <head>, không phải body) để có hiệu lực ngay lần vẽ đầu, không đợi JS cuối trang. */
 html.chart-popout-mode,html.chart-popout-mode body{overflow:hidden!important}html.chart-popout-mode>body>header,
-html.chart-popout-mode #main-wrap>*:not(#lite-chart-panel):not(#overlay){display:none!important}
+html.chart-popout-mode #main-wrap>*:not(#lite-chart-panel):not(#overlay):not(#ts-nmod){display:none!important}
 html.chart-popout-mode #main-wrap{padding:8px}
 html.chart-popout-mode #lite-chart-popout-btn{display:none}html.chart-popout-mode .lite-chart-toggle-icon{transform:rotate(90deg)!important;color:var(--accent)!important}html.chart-popout-mode .lite-chart-panel .panel-hdr{cursor:default!important}
 /* HTML gốc panel CHART luôn có sẵn class .collapsed (JS mới gỡ ra để mở) — vô hiệu hoá 2 rule
@@ -3048,7 +3298,7 @@ html.chart-popout-mode .lite-chart-frame{
 .lite-chart-frame:focus,.lite-chart-frame:focus-visible{outline:none}
 #lite-chart{width:100%;height:540px}
 #lite-rsi-chart{width:100%;height:176px;border-top:1px solid var(--border);display:none}
-#lite-macd-chart{width:100%;height:176px;border-top:1px solid var(--border);display:none;position:relative}.lite-chart-frame tr:nth-child(2)>td:last-child{border-top:1px solid #dde3ee}
+#lite-macd-chart{width:100%;height:176px;border-top:1px solid var(--border);display:none;position:relative}#lite-chart tr:nth-child(2)>td:last-child,#lite-rsi-chart tr:nth-child(2)>td:last-child,#lite-macd-chart tr:nth-child(2)>td:last-child{border-top:1px solid #dde3ee}
 #lite-chart.hide-tv-logo a[href*="tradingview"],#lite-chart.hide-tv-logo [class*="logo"],#lite-chart.hide-tv-logo [class*="attribution"],
 #lite-rsi-chart.hide-tv-logo a[href*="tradingview"],#lite-rsi-chart.hide-tv-logo [class*="logo"],#lite-rsi-chart.hide-tv-logo [class*="attribution"],
 #lite-macd-chart.hide-tv-logo a[href*="tradingview"],#lite-macd-chart.hide-tv-logo [class*="logo"],#lite-macd-chart.hide-tv-logo [class*="attribution"]{display:none!important}
@@ -3198,15 +3448,16 @@ body:not(.key-nav) .lg-sym-item.lg-follow:hover,
 .alert-toast-sub{font-size:11px;color:#4b5563}
 .lite-trade-sidebar{position:absolute;top:0;right:0;bottom:0;width:250px;background:#fff;border-left:1px solid var(--border);z-index:7;display:none;flex-direction:column;font-family:var(--font-mono);box-shadow:-2px 0 10px rgba(17,24,39,.06);overflow-y:auto;box-sizing:border-box;padding:8px 10px}
 .lite-trade-sidebar.on{display:flex}.lite-chart-frame.trade-sidebar-on #lite-chart,.lite-chart-frame.trade-sidebar-on #lite-rsi-chart,.lite-chart-frame.trade-sidebar-on #lite-macd-chart,.lite-chart-frame.trade-sidebar-on #lite-vietstock-iframe,.lite-chart-frame.trade-sidebar-on #lite-fireant-iframe{width:calc(100% - 250px)!important}.lite-chart-frame.trade-sidebar-on .chart-copy-btn{right:252px}.lite-tf-info-btn{height:24px;min-width:28px;border-radius:6px;border:1px solid var(--border);background:#f8fafc;color:var(--muted);font-family:var(--font-mono);font-size:10.5px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;padding:0;line-height:1}.lite-tf-info-btn.on{background:#eef3ff;border-color:var(--accent);color:var(--accent)}
-.ts-hdr{display:flex;flex-direction:column;gap:3px;padding-bottom:6px;border-bottom:1px solid var(--border)}.ts-hdr-row{display:flex;align-items:baseline;justify-content:space-between;gap:8px}.ts-name-wrap{flex:1;min-width:0;max-width:175px;overflow:hidden;white-space:nowrap}.ts-name{display:inline-block;font-size:12px;font-weight:700;color:var(--text);white-space:nowrap;line-height:1.2}.ts-price{font-size:16px;font-weight:800;white-space:nowrap}.ts-sub{font-size:11px;font-weight:600;color:#2563eb}.ts-chg{font-size:11.5px;font-weight:700;white-space:nowrap}.ts-sec{display:flex;flex-direction:column;gap:5px;padding:10px 0 8px;border-bottom:1px solid var(--border)}.ts-sec-title{font-size:10px;font-weight:800;color:var(--muted);letter-spacing:.05em;line-height:1;margin-bottom:2px}@keyframes tsScroll{0%,15%{transform:translateX(0)}65%,80%{transform:translateX(var(--ts-scroll,0px))}95%,100%{transform:translateX(0)}}.ts-name.scrolling{animation:tsScroll 7s ease-in-out infinite}
-.ts-tbl{width:100%;border-collapse:collapse;font-size:11px}.ts-tbl th{font-size:9.5px;color:var(--muted);font-weight:600;padding:2px 4px;text-align:center}.ts-tbl td{padding:3px 4px;text-align:right;white-space:nowrap}.ts-tbl td:nth-child(2),.ts-tbl td:nth-child(3){text-align:center;font-weight:700}
+.ts-hdr{display:flex;flex-direction:column;gap:3px;padding-bottom:0}.ts-hdr-row{display:flex;align-items:baseline;justify-content:space-between;gap:8px}.ts-name-wrap{flex:1;min-width:0;max-width:175px;overflow:hidden;white-space:nowrap}.ts-name{display:inline-block;font-size:12px;font-weight:700;color:var(--text);white-space:nowrap;line-height:1.2}.ts-price{font-size:16px;font-weight:800;white-space:nowrap}.ts-sub{font-size:11px;font-weight:600;color:#2563eb}.ts-chg{font-size:11.5px;font-weight:700;white-space:nowrap}.ts-sec{display:flex;flex-direction:column;gap:5px;padding:10px 0 8px;border-bottom:1px solid var(--border)}.ts-sec-title{font-size:10px;font-weight:800;color:var(--muted);letter-spacing:.05em;line-height:1;margin-bottom:2px}@keyframes tsScroll{0%,15%{transform:translateX(0)}65%,80%{transform:translateX(var(--ts-scroll,0px))}95%,100%{transform:translateX(0)}}.ts-name.scrolling{animation:tsScroll 7s ease-in-out infinite}
+.ts-tbl{width:100%;border-collapse:collapse;font-size:11px}.ts-tbl th{font-size:9.5px;color:var(--muted);font-weight:600;padding:2px 4px;text-align:center}.ts-tbl td{padding:3px 4px;text-align:right;white-space:nowrap;border:none}.ts-tbl td:nth-child(2),.ts-tbl td:nth-child(3){text-align:center;font-weight:700}
 .ts-green{color:var(--green)}.ts-red{color:var(--red)}.ts-yellow{color:#ca8a04}.ts-purple{color:#9333ea}.ts-cyan{color:#06b6d4}.ts-row{display:flex;align-items:center;justify-content:space-between;font-size:11px}.ts-split{font-size:10.5px}.ts-bar{height:6px;border-radius:3px;background:#e5e7eb;display:flex;overflow:hidden;margin:2px 0}.ts-bar-bu{background:var(--green);height:100%;transition:width .2s}.ts-bar-sd{background:var(--red);height:100%;transition:width .2s}.ts-chart-wrap{margin-top:2px;display:flex;flex-direction:column;align-items:center;position:relative}.ts-f-svg{width:100%;height:70px;overflow:visible}.ts-f-tip{position:absolute;z-index:20;display:none;padding:5px 8px;background:#fff;border:1px solid #cbd5e1;border-radius:6px;box-shadow:0 4px 12px rgba(0,0,0,.1);font-size:10px;line-height:1.4;pointer-events:none;white-space:nowrap;color:#1e293b}.ts-fund-grid{display:grid;grid-template-columns:1fr 1fr;gap:4px 18px;font-size:10px}.ts-fund-cell{display:flex;justify-content:space-between;color:var(--text-dim)}.ts-fund-cell b{color:var(--text)}
+.ts-tabs{display:flex;gap:4px;padding:14px 0}.ts-tab{flex:1;height:24px;border:1px solid var(--border);border-radius:5px;background:#f8fafc;color:var(--muted);font-family:var(--font-mono);font-size:10px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;letter-spacing:.03em}.ts-tab.on{background:#eef3ff;border-color:var(--accent);color:var(--accent)}#ts-pane-trade>.ts-sec:first-child{padding-top:0}.ts-news-bar{display:flex;align-items:center;gap:4px;margin-top:-4px;padding:0 0 8px}.ts-news-mode{flex:1;height:22px;border:1px solid var(--border);border-radius:5px;background:#fff;color:var(--muted);font-size:10px;font-weight:700;cursor:pointer}.ts-news-ref{width:22px;height:22px;border:1px solid var(--border);border-radius:5px;background:#fff;color:var(--muted);cursor:pointer;font-size:11px;padding:0}.ts-news-cats{display:flex;gap:3px;padding-bottom:9px;border-bottom:1px solid var(--border)}.ts-news-cat{flex:1;height:20px;border:1px solid var(--border);border-radius:5px;background:#fff;color:var(--muted);font-size:9.5px;font-weight:700;cursor:pointer;padding:0 2px}.ts-news-mode.on,.ts-news-cat.on{background:#eef3ff;color:var(--accent);border-color:var(--accent)}.ts-news-item{display:block;font-family:'IBM Plex Sans',system-ui,-apple-system,sans-serif;text-decoration:none;color:inherit;padding:10px 0 8px;border-bottom:1px solid #eef2f7;cursor:pointer}.ts-news-item:hover .ts-news-t{color:var(--accent)}.ts-news-t{font-size:11.5px;line-height:1.45;font-weight:600;color:var(--text);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.ts-news-dot{display:inline-block;width:6px;height:6px;border-radius:50%;margin-right:5px;vertical-align:1.5px}.ts-news-m{display:flex;align-items:center;justify-content:space-between;gap:4px;font-size:9.5px;color:var(--muted);margin-bottom:8px}.ts-news-ml{display:flex;align-items:center;gap:4px;min-width:0;overflow:hidden;white-space:nowrap}.ts-news-src{background:#eef3ff;border:1px solid #bfdbfe;color:var(--accent);font-size:9px;font-weight:700;padding:0 4px;border-radius:4px;line-height:15px;flex-shrink:0}.ts-news-ago{display:inline-flex;align-items:center;gap:2.5px;color:#059669;font-weight:600;flex-shrink:0}.ts-news-dt{font-size:9px;color:var(--muted);overflow:hidden;text-overflow:ellipsis}.ts-news-m>span:last-child{flex-shrink:0;font-weight:600}.ts-news-empty{padding:18px 6px;text-align:center;font-size:11px;color:var(--muted);line-height:1.5}.ts-nmod{position:fixed;inset:0;z-index:1200;background:rgba(15,23,42,.55);display:none;align-items:center;justify-content:center;padding:12px}.ts-nmod.on{display:flex}.ts-nbox{width:min(920px,96vw);height:min(86vh,820px);background:#fff;border-radius:10px;border:1px solid var(--border);box-shadow:0 18px 50px rgba(0,0,0,.28);display:flex;flex-direction:column;overflow:hidden}.ts-nhdr{display:flex;align-items:center;gap:6px;padding:7px 10px;background:#f8fafc;border-bottom:1px solid var(--border);font-family:var(--font-mono)}.ts-nttl{flex:1;min-width:0;font-size:11.5px;font-weight:700;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ts-nbtn{height:24px;padding:0 8px;border:1px solid var(--border);border-radius:5px;background:#fff;color:var(--text);font-size:10.5px;font-weight:600;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center}.ts-nbtn.on{background:#eef3ff;border-color:var(--accent);color:var(--accent)}.ts-nfrm{flex:1;width:100%;border:0;background:#fff}.lite-trade-sidebar.ts-news-on{overflow:hidden}.lite-trade-sidebar.ts-news-on .ts-hdr,.lite-trade-sidebar.ts-news-on .ts-tabs,.ts-news-bar,.ts-news-cats{flex-shrink:0}.lite-trade-sidebar.ts-news-on #ts-pane-news{display:flex!important;flex-direction:column;flex:1;min-height:0}.lite-trade-sidebar.ts-news-on #ts-news-list{flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;-ms-overflow-style:none}.lite-trade-sidebar.ts-news-on #ts-news-list::-webkit-scrollbar{display:none}
 .lite-draw-sep{width:1px;height:16px;background:var(--border);margin:0 2px}
 .lite-draw-color{width:24px;height:20px;padding:0;border:1px solid var(--border);border-radius:6px;background:none;cursor:pointer}
 .lite-draw-color::-webkit-color-swatch-wrapper{padding:2px}
 .lite-draw-color::-webkit-color-swatch{border:none;border-radius:4px}
 .lite-draw-canvas{position:absolute;top:0;left:0;z-index:2;pointer-events:none}
-.lite-draw-canvas.drawing{pointer-events:auto;cursor:crosshair}
+.lite-draw-canvas.drawing{pointer-events:auto;cursor:crosshair;touch-action:none}
 .lite-shape-bar{position:absolute;z-index:7;display:none;align-items:center;gap:4px;background:#fff;border:1px solid var(--border);border-radius:8px;padding:4px 5px;box-shadow:0 2px 8px rgba(17,24,39,.14);transform:translate(-50%,-100%);margin-top:-10px}
 .lite-shape-bar.on{display:flex}
 .lite-text-input{position:absolute;z-index:8;display:none;min-width:16px;max-width:360px;min-height:18px;padding:2px 4px;font:12px "IBM Plex Mono",monospace;line-height:1.35;color:#111827;background:rgba(255,255,255,.96);border:1px dashed #1a56db;border-radius:3px;outline:none;white-space:pre-wrap;overflow:hidden;resize:none;cursor:text}
@@ -3917,11 +4168,15 @@ body:not(.key-nav) .lg-sym-item.lg-follow:hover,
       <div class="lite-chart-empty" id="lite-chart-empty">Đang tải chart...</div>
       <div class="lite-trade-sidebar" id="lite-trade-sidebar">
         <div class="ts-hdr"><div class="ts-hdr-row"><div class="ts-name-wrap"><span class="ts-name" id="ts-name">---</span></div><span class="ts-price" id="ts-price">---</span></div><div class="ts-hdr-row"><span class="ts-sub" id="ts-sub">---</span><span class="ts-chg" id="ts-chg">---</span></div></div>
-        <div class="ts-sec"><div class="ts-sec-title">GIAO DỊCH</div><div class="ts-row"><span>Mở cửa:</span><b id="ts-open">—</b></div><div class="ts-row"><span>Tham chiếu:</span><b id="ts-ref" class="ts-yellow">—</b></div><div class="ts-row"><span>Cao / Thấp:</span><span><b id="ts-high">—</b> / <b id="ts-low">—</b></span></div><div class="ts-row"><span>Trần / Sàn:</span><span><b id="ts-ceil" class="ts-purple">—</b> / <b id="ts-floor" class="ts-cyan">—</b></span></div><div class="ts-row"><span>Khối lượng:</span><span id="ts-vol-pct">—</span></div><div class="ts-row"><span>Giá trị:</span><span id="ts-val-str" style="font-size:10px">—</span></div></div>
+        <div class="ts-tabs" id="ts-tabs"><button type="button" class="ts-tab on" data-ts-tab="trade">GIAO DỊCH</button><button type="button" class="ts-tab" data-ts-tab="news">TIN TỨC</button></div>
+        <div id="ts-pane-trade">
+        <div class="ts-sec"><div class="ts-sec-title">THÔNG TIN CHUNG</div><div class="ts-row"><span>Mở cửa:</span><b id="ts-open">—</b></div><div class="ts-row"><span>Tham chiếu:</span><b id="ts-ref" class="ts-yellow">—</b></div><div class="ts-row"><span>Cao / Thấp:</span><span><b id="ts-high">—</b> / <b id="ts-low">—</b></span></div><div class="ts-row"><span>Trần / Sàn:</span><span><b id="ts-ceil" class="ts-purple">—</b> / <b id="ts-floor" class="ts-cyan">—</b></span></div><div class="ts-row"><span>Khối lượng:</span><span id="ts-vol-pct">—</span></div><div class="ts-row"><span>Giá trị:</span><span id="ts-val-str" style="font-size:10px">—</span></div></div>
         <div class="ts-sec"><div class="ts-sec-title">BƯỚC GIÁ</div><table class="ts-tbl"><thead><tr><th>KL Mua</th><th>Giá Mua</th><th>Giá Bán</th><th>KL Bán</th></tr></thead><tbody id="ts-depth-body"></tbody></table></div>
         <div class="ts-sec"><div class="ts-sec-title">KHỚP CHỦ ĐỘNG</div><div class="ts-row"><span>Tổng KL:</span><b id="ts-vol-total">—</b></div><div class="ts-bar"><div class="ts-bar-bu" id="ts-bar-bu" style="width:50%"></div><div class="ts-bar-sd" id="ts-bar-sd" style="width:50%"></div></div><div class="ts-row ts-split"><span class="ts-green">Mua: <b id="ts-vol-bu">—</b></span><span class="ts-red">Bán: <b id="ts-vol-sd">—</b></span></div></div>
         <div class="ts-sec"><div class="ts-sec-title">KHỐI NGOẠI</div><div class="ts-row ts-split"><span>Mua: <b id="ts-f-buy" class="ts-green">—</b></span><span>Bán: <b id="ts-f-sell" class="ts-red">—</b></span><span>Ròng: <b id="ts-f-net">—</b></span></div><div class="ts-chart-wrap"><svg id="ts-f-chart" viewBox="0 0 250 70" class="ts-f-svg"></svg><div class="ts-f-tip" id="ts-f-tip"></div></div></div>
         <div class="ts-sec" id="ts-sec-fund"><div class="ts-sec-title">CƠ BẢN</div><div class="ts-fund-grid"><div class="ts-fund-cell"><span>P/E:</span><b id="ts-f-pe">—</b></div><div class="ts-fund-cell"><span>P/B:</span><b id="ts-f-pb">—</b></div><div class="ts-fund-cell"><span>ROA:</span><b id="ts-f-roa">—</b></div><div class="ts-fund-cell"><span>ROE:</span><b id="ts-f-roe">—</b></div><div class="ts-fund-cell"><span>EPS:</span><b id="ts-f-eps">—</b></div><div class="ts-fund-cell"><span>Beta:</span><b id="ts-f-beta">—</b></div><div class="ts-fund-cell"><span>Float:</span><b id="ts-f-ff">—</b></div><div class="ts-fund-cell"><span>SH NN:</span><b id="ts-f-fo">—</b></div><div class="ts-fund-cell"><span>Vốn hóa:</span><b id="ts-f-cap">—</b></div><div class="ts-fund-cell"><span>Biên LNR:</span><b id="ts-f-nm">—</b></div></div></div><div class="ts-sec" id="ts-sec-bl"><div class="ts-sec-title" id="ts-bl-toggle" style="cursor:pointer;display:flex;justify-content:space-between;align-items:center;user-select:none"><span>LĨNH VỰC KD</span><span id="ts-bl-arrow" style="font-size:10px;color:var(--muted)">▶</span></div><div id="ts-bl-body" style="display:none;margin-top:4px;padding:4px 6px;background:rgba(255,255,255,0.03);border-radius:4px;font-size:11px;line-height:1.45;color:var(--text);max-height:320px;overflow-y:auto;white-space:pre-line;text-align:justify;scrollbar-width:thin"></div></div>
+        </div>
+        <div id="ts-pane-news" style="display:none"><div class="ts-news-bar"><button type="button" class="ts-news-mode on" id="ts-news-btn-sym">Theo mã</button><button type="button" class="ts-news-mode" id="ts-news-btn-mkt">Thị trường</button><button type="button" class="ts-news-ref" id="ts-news-refresh" title="Tải lại tin tức">↻</button></div><div class="ts-news-cats" id="ts-news-cats"><button type="button" class="ts-news-cat on" data-cat="all">Tất cả</button><button type="button" class="ts-news-cat" data-cat="earnings">KQKD</button><button type="button" class="ts-news-cat" data-cat="dividends">Cổ tức</button><button type="button" class="ts-news-cat" data-cat="macro">Vĩ mô</button></div><div id="ts-news-list"><div class="ts-news-empty">Chọn tab để tải tin...</div></div></div>
       </div>
     </div>
   </div>
@@ -4162,6 +4417,7 @@ body:not(.key-nav) .lg-sym-item.lg-follow:hover,
   </div>
 </div>
 
+<div class="ts-nmod" id="ts-nmod"><div class="ts-nbox"><div class="ts-nhdr"><span class="ts-nttl" id="ts-nttl">Tin tức</span><button type="button" class="ts-nbtn" id="ts-nreader" title="Chuyển chế độ đọc gọn không quảng cáo">Đọc gọn</button><a class="ts-nbtn" id="ts-nopen" href="#" target="_blank" rel="noopener noreferrer">Mở web ↗</a><button type="button" class="ts-nbtn" id="ts-nclose">✕</button></div><iframe class="ts-nfrm" id="ts-nfrm" src="about:blank"></iframe></div></div>
 <div id="edge-swipe-zone"></div>
 
 <!-- defer: file đã preload song song ở <head>, defer chỉ để khỏi chặn parse HTML tại dòng này.
@@ -4717,7 +4973,7 @@ function initLiteChart(){
     const _liteDrawLoop=()=>{
       if(!_liteDrawLoopActive)return;
       if(!document.hidden&&!_liteChartLoading&&_liteDrawCtx&&DOM.liteChartFrame&&DOM.liteChartFrame.offsetParent!==null
-         &&(_liteDrawings.length||_liteDrawActive||_liteBBFillData||_liteTrendFillData||_liteBuyArrowData||(_liteHistorySignals&&_liteHistorySignals.length))){
+         &&(_liteDrawings.length||_liteDrawActive||_liteLinePending||_liteChannelPending||_liteArcPending||_liteZigzagPending||_liteBBFillData||_liteTrendFillData||_liteBuyArrowData||(_liteHistorySignals&&_liteHistorySignals.length))){
         redrawLiteDrawings();
       }
       requestAnimationFrame(_liteDrawLoop);
@@ -5315,98 +5571,107 @@ function resizeLiteDrawCanvas(){
   _liteDrawCtx.setTransform(dpr,0,0,dpr,0,0);
 }
 const _barMs=b=>b?(typeof b.time==='number'?b.time*1000:new Date(liteTimeKey(b.time)+'T00:00:00Z').getTime()):0;
+let _liteTimeMetaCache={len:0,firstTs:0,lastTs:0,meta:null};
+function _liteGetTimeMeta(){
+  const arr=_liteData,len=Array.isArray(arr)?arr.length:0;
+  if(!len)return{tsList:[],stepMs:86400000,avgCalendarMs:86400000};
+  const firstTs=_barMs(arr[0]),lastTs=_barMs(arr[len-1]);
+  if(_liteTimeMetaCache.meta&&_liteTimeMetaCache.len===len&&_liteTimeMetaCache.firstTs===firstTs&&_liteTimeMetaCache.lastTs===lastTs)return _liteTimeMetaCache.meta;
+  const tsList=arr.map(_barMs),diffs=[];
+  for(let i=Math.max(1,len-40);i<len;i++){const d=tsList[i]-tsList[i-1];if(d>0)diffs.push(d);}
+  diffs.sort((a,b)=>a-b);
+  const stepMs=diffs.length?Math.max(1000,diffs[Math.floor(diffs.length/2)]):86400000;
+  const avgCalendarMs=(len>=5&&lastTs>firstTs)?Math.max(stepMs,(lastTs-firstTs)/(len-1)):stepMs;
+  return(_liteTimeMetaCache={len,firstTs,lastTs,meta:{tsList,stepMs,avgCalendarMs}}).meta;
+}
+const LITE_MON_EPOCH_MS=Date.UTC(1970,0,5,0,0,0),LITE_DAY_MS=86400000;
+const _liteIsDailyStep=m=>['1D','D'].includes((_liteTf||'1D').toUpperCase())&&m.stepMs>=72000000&&m.stepMs<=108000000;
+const _liteUtcToTradeDay=ms=>{const d=(ms-LITE_MON_EPOCH_MS)/LITE_DAY_MS,w=Math.floor(d/7),dow=d-w*7;return w*5+(dow<5?dow:5);};
+const _liteTradeDayToUtc=td=>{const w=Math.floor(td/5);return Math.round(LITE_MON_EPOCH_MS+(w*7+(td-w*5))*LITE_DAY_MS);};
+function _liteShiftEdgeTs(baseTs,deltaBars,m){
+  if(_liteIsDailyStep(m))return _liteTradeDayToUtc(_liteUtcToTradeDay(baseTs)+deltaBars);
+  const s=deltaBars<0?-1:1,d=Math.abs(deltaBars);
+  return Math.round(baseTs+s*(d<=2?d*m.stepMs:2*m.stepMs+(d-2)*m.avgCalendarMs));
+}
+function _liteEdgeDeltaBars(targetTs,baseTs,m){
+  if(_liteIsDailyStep(m))return _liteUtcToTradeDay(targetTs)-_liteUtcToTradeDay(baseTs);
+  const dt=targetTs-baseTs,s=dt<0?-1:1,adt=Math.abs(dt),span=2*m.stepMs;
+  return s*(adt<=span?adt/m.stepMs:2+(adt-span)/m.avgCalendarMs);
+}
 function _litePtWithTime(l,p){
-  if(l===null||l===undefined||!Number.isFinite(l))return{l:0,p:p||0,ts:null};
-  let ts=null,futureOffset=null,futureTf=null;
-  if(_liteData&&_liteData.length){
-    const lastIdx=_liteData.length-1;
-    if(_liteData.length===1){
-      ts=_barMs(_liteData[0]);
-    }else if(l<=0){
-      const t0=_barMs(_liteData[0]),t1=_barMs(_liteData[1]);
-      ts=t0+l*(t1-t0);
-    }else if(l>lastIdx+0.4){
-      futureOffset=l-lastIdx;futureTf=_liteTf;
-      const tLast=_barMs(_liteData[lastIdx]),tPrev=_barMs(_liteData[lastIdx-1]);
-      ts=tLast+(l-lastIdx)*(tLast-tPrev);
-    }else if(l>=lastIdx-0.4){
-      ts=_barMs(_liteData[lastIdx]);
-    }else{
-      const b=Math.floor(l),f=l-b;
-      const t1=_barMs(_liteData[b]),t2=_barMs(_liteData[b+1]);
-      ts=t1+f*(t2-t1);
-    }
+  if(!Number.isFinite(l))return{l:0,p:p||0,ts:null};
+  const m=_liteGetTimeMeta(),tsList=m.tsList,len=tsList.length;
+  let ts=null;
+  if(len){
+    if(len===1||l<=0)ts=_liteShiftEdgeTs(tsList[0],l,m);
+    else if(l>=len-1)ts=_liteShiftEdgeTs(tsList[len-1],l-(len-1),m);
+    else{const b=Math.floor(l),t1=tsList[b];ts=Math.round(t1+(l-b)*(tsList[b+1]-t1));}
   }
-  return{l,p,ts,futureOffset,futureTf,origTf:(_liteTf||'1D').toUpperCase()};
+  return{l,p,ts};
 }
 function _litePtLogical(pt){
-  if(!pt)return null;
-  if(typeof pt==='number')return pt;
-  if(!_liteData||!_liteData.length)return pt.l;
-  const lastIdx=_liteData.length-1;
-  if(Number.isFinite(pt.futureOffset)&&pt.futureOffset>0.4)return(pt.futureTf===_liteTf)?lastIdx+pt.futureOffset:lastIdx;
-  const targetTs=pt.ts;
-  if(!targetTs)return pt.l;
-  if(lastIdx===0)return 0;
-  const t0=_barMs(_liteData[0]);
-  if(targetTs<=t0)return (targetTs-t0)/(_barMs(_liteData[1])-t0);
-  const tLast=_barMs(_liteData[lastIdx]);
-  if(targetTs>=tLast)return lastIdx+(targetTs-tLast)/(tLast-_barMs(_liteData[lastIdx-1]));
-
-  const tf=(_liteTf||'1D').toUpperCase(),targetDate=new Date(targetTs),tY=targetDate.getUTCFullYear(),tM=targetDate.getUTCMonth();
-  if(tf==='1M'||tf==='M'||tf==='MONTH'||tf==='MONTHLY'){
-    for(let i=0;i<_liteData.length;i++){const d=new Date(_barMs(_liteData[i]));if(d.getUTCFullYear()===tY&&d.getUTCMonth()===tM)return i;}
-  }
-  const isSubW=(tf==='1W'||tf==='W')&&(pt.origTf==='1M'||targetDate.getUTCDate()===1);
-  const isSubD=(tf==='1D'||tf==='D')&&(pt.origTf==='1M'||pt.origTf==='1W'||targetDate.getUTCDate()===1||targetDate.getUTCDay()===1);
-  if(isSubW||isSubD){
-    const matchFn=(tf==='1W'||tf==='W'||pt.origTf==='1M'||targetDate.getUTCDate()===1)?d=>(d.getUTCFullYear()===tY&&d.getUTCMonth()===tM):d=>Math.abs(targetTs-d.getTime())<4.0*86400000;
-    let bestIdx=null,minDist=Infinity;
-    for(let i=0;i<_liteData.length;i++){
-      const bar=_liteData[i],d=new Date(_barMs(bar));
-      if(!matchFn(d))continue;
-      const p=pt.p||0,dist=Math.min(Math.abs((bar.high||p)-p),Math.abs((bar.low||p)-p),Math.abs((bar.close||p)-p));
-      if(dist<minDist){minDist=dist;bestIdx=i;}
-    }
-    if(bestIdx!==null)return bestIdx;
-  }
-  if(tf==='1W'||tf==='W'){
-    for(let i=0;i<_liteData.length;i++){if(Math.abs(targetTs-_barMs(_liteData[i]))<4.0*86400000)return i;}
-  }
-  const idx=_liteData.findIndex(b=>_barMs(b)>=targetTs);
-  if(idx===0)return 0;
-  if(idx>0){
-    const t1=_barMs(_liteData[idx-1]),t2=_barMs(_liteData[idx]);
-    return (idx-1)+(targetTs-t1)/(t2-t1);
-  }
-  return pt.l;
+  if(!pt||typeof pt==='number')return pt??null;
+  const m=_liteGetTimeMeta(),tsList=m.tsList,len=tsList.length,targetTs=pt.ts;
+  if(!len)return pt.l;
+  if(!Number.isFinite(targetTs))return(Number.isFinite(pt.futureOffset)&&pt.futureOffset>0.4)?(pt.futureTf===_liteTf?len-1+pt.futureOffset:len-1):pt.l;
+  if(len===1||targetTs<=tsList[0])return _liteEdgeDeltaBars(targetTs,tsList[0],m);
+  if(targetTs>=tsList[len-1])return(len-1)+_liteEdgeDeltaBars(targetTs,tsList[len-1],m);
+  let lo=0,hi=len-1;
+  while(lo+1<hi){const mid=(lo+hi)>>1;if(tsList[mid]<=targetTs)lo=mid;else hi=mid;}
+  const t1=tsList[lo],t2=tsList[hi];
+  return(t2<=t1||targetTs===t1)?lo:(targetTs===t2?hi:lo+Math.max(0,Math.min(1,(targetTs-t1)/(t2-t1))));
 }
 function _liteLogicalToX(pt){
+  if(!_liteChart)return null;
   const l=(typeof pt==='object'&&pt!==null)?_litePtLogical(pt):pt;
-  const c=_liteChart&&_liteChart.timeScale().logicalToCoordinate(l);
-  return Number.isFinite(c)?c:null;
+  if(!Number.isFinite(l))return null;
+  const ts=_liteChart.timeScale(),r=Math.floor(l),frac=l-r,c0=ts.logicalToCoordinate(r);
+  if(!Number.isFinite(c0))return null;
+  if(Math.abs(frac)<1e-9)return c0;
+  const c1=ts.logicalToCoordinate(r+1);
+  return Number.isFinite(c1)?(c0+frac*(c1-c0)):c0;
 }
 function _liteXToLogical(x){
-  const l=_liteChart&&_liteChart.timeScale().coordinateToLogical(x);
-  return Number.isFinite(l)?l:null;
+  if(!_liteChart||!Number.isFinite(x))return null;
+  const ts=_liteChart.timeScale(),l=ts.coordinateToLogical(x);
+  if(!Number.isFinite(l))return null;
+  const r=Math.round(l),c0=ts.logicalToCoordinate(r),c1=ts.logicalToCoordinate(r+1);
+  return(Number.isFinite(c0)&&Number.isFinite(c1)&&Math.abs(c1-c0)>1e-6)?(r+(x-c0)/(c1-c0)):l;
 }
-function _litePriceToY(p){
-  const c=_liteCandle&&_liteCandle.priceToCoordinate(p);
-  return Number.isFinite(c)?c:null;
-}
-function _liteYToPrice(y){
-  const p=_liteCandle&&_liteCandle.coordinateToPrice(y);
-  return Number.isFinite(p)?p:null;
-}
-function _liteXYFromEvent(ev){
-  const rect=DOM.liteDrawCanvas.getBoundingClientRect();
-  return{x:ev.clientX-rect.left,y:ev.clientY-rect.top};
-}
-function _litePtFromEvent(ev){
+function _litePriceToY(p){const c=_liteCandle&&_liteCandle.priceToCoordinate(p);return Number.isFinite(c)?c:null;}
+function _liteYToPrice(y){const p=_liteCandle&&_liteCandle.coordinateToPrice(y);return Number.isFinite(p)?p:null;}
+function _liteXYFromEvent(ev){const rect=DOM.liteDrawCanvas.getBoundingClientRect();return{x:ev.clientX-rect.left,y:ev.clientY-rect.top};}
+function _litePtFromEvent(ev,anchorPt){
   const{x,y}=_liteXYFromEvent(ev);
-  const l=_liteXToLogical(x),p=_liteYToPrice(y);
-  if(l===null||p===null)return null;
-  return _litePtWithTime(l,p);
+  let pt=null;
+  if(ev&&(ev.ctrlKey||ev.metaKey)&&_liteData?.length&&_liteChart&&_liteCandle){
+    const lRaw=_liteXToLogical(x),idx=lRaw!==null?Math.round(lRaw):-1,bar=_liteData[idx],barX=bar?_liteLogicalToX(idx):null;
+    if(bar&&barX!==null&&Math.abs(x-barX)<=30){
+      let bestP=null,bestD=40.0001;
+      for(const pr of[bar.high,bar.low,bar.open,bar.close]){
+        const cy=Number.isFinite(pr)?_litePriceToY(pr):null,d=cy!==null?Math.abs(y-cy):Infinity;
+        if(d<bestD){bestD=d;bestP=pr;}
+      }
+      if(bestP!==null)pt=_litePtWithTime(idx,bestP);
+    }
+  }
+  if(!pt){
+    const l=_liteXToLogical(x),p=_liteYToPrice(y);
+    if(l===null||p===null)return null;
+    pt=_litePtWithTime(l,p);
+  }
+  if(ev?.shiftKey&&anchorPt){
+    const ax=_liteLogicalToX(anchorPt),ay=_litePriceToY(anchorPt.p);
+    if(ax!==null&&ay!==null){
+      const sx=_liteLogicalToX(pt)??x,sy=_litePriceToY(pt.p)??y,dx=sx-ax,dy=sy-ay,len=Math.hypot(dx,dy);
+      if(len>1e-6){
+        const ang=Math.round(Math.atan2(dy,dx)/(Math.PI/4))*(Math.PI/4);
+        const sl=_liteXToLogical(ax+Math.cos(ang)*len),sp=_liteYToPrice(ay+Math.sin(ang)*len);
+        if(sl!==null&&sp!==null)pt=_litePtWithTime(sl,sp);
+      }
+    }
+  }
+  return pt;
 }
 function _liteDrawLine(ctx,x1,y1,x2,y2,color,dash,width){
   ctx.save();ctx.strokeStyle=color;ctx.lineWidth=width||1.4;if(dash)ctx.setLineDash(dash);
@@ -5927,7 +6192,7 @@ function setLiteDrawTool(tool){
   if(_liteDrawTool!=='zigzag'&&prevTool==='zigzag'&&hadZigzag)_liteFinishZigzag();
   else if(_liteDrawTool!=='zigzag')_liteZigzagPending=null;
   if(_liteDrawTool!=='text'&&_liteTextEditPos)_liteCommitTextInput();
-  if(_liteDrawTool!=='trendline'&&_liteDrawTool!=='rect'&&_liteDrawTool!=='channel'&&_liteDrawTool!=='arc'&&_liteDrawTool!=='arrow')_liteLinePending=null;
+  if(_liteLinePending&&_liteLinePending.type!==_liteDrawTool)_liteLinePending=null;
   if(_liteDrawTool!=='cursor')_liteSelectedId=null;
   DOM.liteDrawToolbar?.querySelectorAll('.lite-draw-btn[data-tool]').forEach(b=>b.classList.toggle('on',b.dataset.tool===_liteDrawTool));
   if(DOM.liteDrawCanvas)DOM.liteDrawCanvas.classList.toggle('drawing',_liteDrawTool!=='cursor');
@@ -6267,7 +6532,8 @@ function _liteStartShapeDrag(hit,ev){
     startL:startPt.l,startP:startPt.p
   };
   const move=ev2=>{
-    const cur=_litePtFromEvent(ev2);if(!cur||!_liteDragInfo)return;
+    const anchor=(d.type==='trendline'||d.type==='arrow')&&(hit.part==='p0'||hit.part==='p1')?_liteDragInfo.origPoints[hit.part==='p0'?1:0]:null;
+    const cur=_litePtFromEvent(ev2,anchor);if(!cur||!_liteDragInfo)return;
     _liteApplyDrag(d,_liteDragInfo,cur);
     redrawLiteDrawings();if((d.type==='hline'||d.type==='vline')&&_liteMoveXhair){const{x,y}=_liteXYFromEvent(ev2),p=d.points[0],pX=d.type==='vline'?(_liteLogicalToX(p.l)||x):x,pY=d.type==='hline'?(_litePriceToY(p.p)||y):y,tL=d.type==='vline'?p.l:cur.l,idx=Math.round(tL),b=(_liteData&&_liteData[idx])||null,tTs=d.type==='vline'?p.ts:cur.ts,tTxt=b?fmtLiteDate(b.time):(tTs?fmtLiteDate(new Date(tTs).toISOString().slice(0,10)):'');if(b&&b!==_liteHoverBar){_liteHoverBar=b;updateLiteTitle(b);updateLiteBigPrice(b);}_liteMoveXhair(pX,pY,fmtLiteNum(d.type==='hline'?p.p:cur.p),tTxt);}
   };
@@ -6723,6 +6989,15 @@ function bindLiteDrawToolbar(){
     const lineP=pend.points[0].p+(pend.points[1].p-pend.points[0].p)*(pL-p0L)/denom;
     return p.p-lineP;
   }
+  const _liteResolveSecondPt=(pend,ev)=>_litePtFromEvent(ev,(pend.type==='trendline'||pend.type==='arrow')?pend.points[0]:null);
+  function _liteCommitPendingLine(pend){
+    delete pend._dragging;_liteLinePending=null;
+    const p0=pend.points[0],p1=pend.points[1];
+    if(!p0||!p1||(Math.abs(p1.l-p0.l)<=0.05&&Math.abs(p1.p-p0.p)<=1e-9)){redrawLiteDrawings();return;}
+    if(pend.type==='channel'){_liteChannelPending=pend;redrawLiteDrawings();}
+    else if(pend.type==='arc'){_liteArcPending=pend;redrawLiteDrawings();}
+    else{_liteDrawings.push(pend);saveLiteDrawings();setLiteDrawTool('cursor');_liteSelectShape(pend.id);}
+  }
   DOM.liteDrawCanvas.addEventListener('pointermove',e=>{
     if(_liteChannelPending){
       const p=_litePtFromEvent(e);if(!p)return;
@@ -6744,9 +7019,11 @@ function bindLiteDrawToolbar(){
       return;
     }
     if(_liteLinePending){
-      const p=_litePtFromEvent(e);if(!p)return;
-      _liteLinePending.points[1]=p;
-      redrawLiteDrawings();
+      if(!_liteLinePending._dragging){
+        const p=_liteResolveSecondPt(_liteLinePending,e);if(!p)return;
+        _liteLinePending.points[1]=p;
+        redrawLiteDrawings();
+      }
       return;
     }if((_liteDrawTool==='hline'||_liteDrawTool==='vline')&&_liteMoveXhair){const p=_litePtFromEvent(e);if(p){const{x,y}=_liteXYFromEvent(e),idx=Math.round(p.l),b=(_liteData&&_liteData[idx])||null,tTxt=b?fmtLiteDate(b.time):(p.ts?fmtLiteDate(new Date(p.ts).toISOString().slice(0,10)):'');if(b&&b!==_liteHoverBar){_liteHoverBar=b;updateLiteTitle(b);updateLiteBigPrice(b);}_liteMoveXhair(_liteDrawTool==='vline'?(_liteLogicalToX(p.l)||x):x,_liteDrawTool==='hline'?(_litePriceToY(p.p)||y):y,fmtLiteNum(p.p),tTxt);}}
   });DOM.liteDrawCanvas.addEventListener('pointerleave',()=>{if((_liteDrawTool==='hline'||_liteDrawTool==='vline')&&_liteHideXhair)_liteHideXhair();});
@@ -6812,30 +7089,24 @@ function bindLiteDrawToolbar(){
     }
     if(_liteDrawTool==='trendline'||_liteDrawTool==='rect'||_liteDrawTool==='arrow'||_liteDrawTool==='channel'||_liteDrawTool==='arc'){
       if(_liteLinePending&&_liteLinePending.type===_liteDrawTool){
-        _liteLinePending.points[1]=p0;
-        const moved=Math.abs(p0.l-_liteLinePending.points[0].l)>0.4||Math.abs(p0.p-_liteLinePending.points[0].p)>1e-9;
-        if(moved){
-          if(_liteDrawTool==='channel'){
-            _liteChannelPending=_liteLinePending;_liteLinePending=null;
-            redrawLiteDrawings();
-          }else if(_liteDrawTool==='arc'){
-            _liteArcPending=_liteLinePending;_liteLinePending=null;
-            redrawLiteDrawings();
-          }else{
-            _liteDrawings.push(_liteLinePending);
-            const newId=_liteLinePending.id;
-            _liteLinePending=null;
-            saveLiteDrawings();
-            setLiteDrawTool('cursor');_liteSelectShape(newId);
-          }
-        }else{
-          _liteLinePending=null;
-          redrawLiteDrawings();
-        }
+        _liteLinePending.points[1]=_liteResolveSecondPt(_liteLinePending,e)||p0;
+        _liteCommitPendingLine(_liteLinePending);
         return;
       }
-      _liteLinePending={id:_liteDrawSeq++,type:_liteDrawTool,points:[p0,p0],color:_liteDrawColor};
-      redrawLiteDrawings();
+      const startXY=_liteXYFromEvent(e),pend={id:_liteDrawSeq++,type:_liteDrawTool,points:[p0,p0],color:_liteDrawColor,_dragging:true};
+      _liteLinePending=pend;redrawLiteDrawings();
+      const dragMove=ev2=>{if(_liteLinePending!==pend)return;const pCur=_liteResolveSecondPt(pend,ev2);if(pCur){pend.points[1]=pCur;redrawLiteDrawings();}};
+      const dragUp=ev2=>{
+        window.removeEventListener('pointermove',dragMove);window.removeEventListener('pointerup',dragUp);window.removeEventListener('pointercancel',dragUp);
+        delete pend._dragging;
+        if(_liteLinePending!==pend)return;
+        const endXY=_liteXYFromEvent(ev2);
+        if(Math.hypot(endXY.x-startXY.x,endXY.y-startXY.y)>12){
+          const pEnd=_liteResolveSecondPt(pend,ev2);if(pEnd)pend.points[1]=pEnd;
+          _liteCommitPendingLine(pend);
+        }
+      };
+      window.addEventListener('pointermove',dragMove);window.addEventListener('pointerup',dragUp);window.addEventListener('pointercancel',dragUp);
       return;
     }
     _liteDrawActive={id:_liteDrawSeq++,type:_liteDrawTool,points:[p0,p0],color:_liteDrawTool==='position'?'#111827':_liteDrawColor};
@@ -8540,7 +8811,8 @@ function renderIndices(res){
     const oDbl = isClk ? `ondblclick="if(_hmapClickTimer)clearTimeout(_hmapClickTimer);_jumpLiteChart('${m.k}');openChart('${m.k}')"` : '';
     return `<div class="index-card" style="${cStr}" ${oClk} ${oDbl}><div class="idx-row"><span class="idx-name">${m.n}</span><span class="idx-val">${(data.totalValue||0).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2})}&nbsp;T</span></div><div class="idx-row" style="margin-top:2px"><span class="idx-score" style="color:${color}">${score.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2})}</span><span class="idx-change" style="color:${color}">${sign}${change.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2})} (${sign}${pct.toFixed(2)}%)</span></div><div class="idx-chart-box">${drawIndexChart(data, m.k)}</div></div>`;
   }).join('');
-  const gCard=res.value?.VNINDEX?.closes?.length?`<div class="index-card"><div class="idx-row"><span class="idx-name">QUỐC TẾ</span></div><div style="display:grid;grid-template-rows:repeat(3,1fr);align-items:center;flex:1;font-size:11px;margin-top:5px">${[['GOLD','GOLD',_IC_GOLD],['BTC','BTC',_IC_BTC],['DJI','DJI','🇺🇸']].map(([k,s,ic])=>{const it=(window._lastHmapData||{})[k]||{},p=it.pct,c=p>0?'#0e9f6e':p<0?'#e02424':'#d97706',pr=it.price!=null?Number(it.price).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}):'--',pct=p!=null?(p>0?'+':'')+Number(p).toFixed(2)+'%':'--';return `<div class="idx-grow" onclick="_hmapDesktopClick('${k}')" ondblclick="if(_hmapClickTimer)clearTimeout(_hmapClickTimer);_jumpLiteChart('${k}');openChart('${k}')"><span style="display:flex;align-items:center;justify-content:center;height:18px;line-height:1">${ic}</span><span style="font-weight:700">${s}</span><span style="text-align:center;font-weight:600">${pr}</span><span style="text-align:right;font-weight:700;color:${c}">${pct}</span></div>`;}).join('')}</div></div>`:'';
+  const _gRow=([k,s,ic])=>{const it=(window._lastHmapData||{})[k]||{},p=it.pct,c=p>0?'#0e9f6e':p<0?'#e02424':'#d97706',pr=it.price!=null?Number(it.price).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}):'--',pct=p!=null?(p>0?'+':'')+Number(p).toFixed(2)+'%':'--';return `<div class="idx-grow" onclick="_hmapDesktopClick('${k}')" ondblclick="if(_hmapClickTimer)clearTimeout(_hmapClickTimer);_jumpLiteChart('${k}');openChart('${k}')"><span style="display:flex;align-items:center;justify-content:center;height:18px;line-height:1">${ic}</span><span style="font-weight:700">${s}</span><span style="text-align:center;font-weight:600">${pr}</span><span style="text-align:right;font-weight:700;color:${c}">${pct}</span></div>`;};
+  const gCard=res.value?.VNINDEX?.closes?.length?[[['GOLD','GOLD',_IC_GOLD],['BTC','BTC',_IC_BTC],['DJI','DJI','🇺🇸']],[['DXY','DXY','💵'],['WTI','WTI','🛢️'],['BRENT','BRENT','<svg width="14" height="16" viewBox="0 0 24 26"><path d="M12 2C12 2 4 11.5 4 16.5a8 8 0 0 0 16 0C20 11.5 12 2 12 2z" fill="#1e293b"/></svg>']]].map(grp=>`<div class="index-card"><div class="idx-row"><span class="idx-name">QUỐC TẾ</span></div><div style="display:grid;grid-template-rows:repeat(3,1fr);align-items:center;flex:1;font-size:11px;margin-top:5px">${grp.map(_gRow).join('')}</div></div>`).join(''):'';
   grid.innerHTML=html+gCard;
   if(panel)panel.style.display=(res.value?.VNINDEX?.closes?.length)?'':'none';
 }
@@ -8825,7 +9097,8 @@ function renderMktChart(config){
   });
 }
 
-function mktRefreshAll(){loadMktValuation();loadMktAllocation();loadMktForeignFlow();loadMktProprietaryFlow();
+let _lastMktAt=0;
+function mktRefreshAll(){_lastMktAt=Date.now();loadMktValuation();loadMktAllocation();loadMktForeignFlow();loadMktProprietaryFlow();
   loadMktLiquidityImpact();}
 function mktRerenderVisible(){
   if(mktValuationState.rows.length)renderMktValuation();
@@ -8856,7 +9129,7 @@ function mktInitOnce(){
     loadMktAllocation();
   });
   mktRefreshAll();
-  _mktRefreshTimer=setInterval(mktRefreshAll,MKT_AUTO_REFRESH_MS);
+  _mktRefreshTimer=setInterval(()=>{if(!document.hidden)mktRefreshAll();},MKT_AUTO_REFRESH_MS);
 }
 window.addEventListener('resize',()=>{
   if(!_mktLoaded)return;
@@ -9577,7 +9850,7 @@ const _EXTRA_QUOTE_MIN_INTERVAL=20000;
 async function _lgFillMissingQuotes(force=false){
   if(!force&&(!DOM.lgSidebar||!DOM.lgSidebar.classList.contains('on')))return;
   const now=Date.now(),missing=[],seen=new Set();
-  ['GOLD','BTC','DJI',..._lgGetGroups().flatMap(g=>g.syms)].forEach(sym=>{
+  _lgGetGroups().flatMap(g=>g.syms).forEach(sym=>{
     if(!sym||seen.has(sym))return;
     seen.add(sym);
     if(window._mainHmapKeys && window._mainHmapKeys.has(sym)) return; // Có trong Heatmap chính rồi, không cần bù
@@ -9696,6 +9969,7 @@ function _lgGetGroups(){
     {name:'SỨC MẠNH',syms:[..._strengthTodayMap.keys()],isStrength:true},
     {name:'ATTENT',syms:[..._attentTodayMap.keys()]},
     {name:'BREAKVOL',syms:[..._breakvolTodayMap.keys()]},
+    {name:'QUỐC TẾ',syms:['GOLD','BTC','DJI','DXY','WTI','BRENT','USDVND']},
     ..._hvGroups
   ];
   const ord=_lgLoadGroupOrder();
@@ -9778,14 +10052,14 @@ DOM.lgToggleBtn?.addEventListener('click',e=>{
 });
 const _foreignHistCache=new Map();
 const _fmtT=v=>{if(!v||!isFinite(v))return '0T';const t=v/1e9;return (Math.abs(t)>=10?t.toFixed(1):t.toFixed(2))+'T';};
-const _isIdx=s=>/^(VNINDEX|VN30|HNX|HNX30|UPCOM|VN100|VNMID|VNSML|VNALL|VNX50|VNFIN|VNFINLEAD|VNREAL|GOLD|BTC|DJI)$/i.test(s)||s.includes('INDEX');
+const _isIdx=s=>/^(VNINDEX|VN30|HNX|HNX30|UPCOM|VN100|VNMID|VNSML|VNALL|VNX50|VNFIN|VNFINLEAD|VNREAL|GOLD|BTC|DJI|DXY|WTI|USOIL|BRENT|UKOIL|USDVND)$/i.test(s)||s.includes('INDEX');
 function _renderForeign10dChart(sym,rows,liveNet,dDate){
   const svg=$('ts-f-chart');if(!svg)return;
   const isIdx=_isIdx(sym),list=(rows||[]).filter(r=>r.date),lastD=list.length?list[list.length-1].date.slice(0,10):'',curD=dDate?String(dDate).slice(0,10):'',m=new Map(list.map(r=>[r.date.slice(0,10),+r.netVal||0]));
   if(!isIdx&&list.length&&curD&&curD>=lastD&&liveNet!=null)m.set(curD,liveNet);const data=[...m].slice(-10).map(([d,v])=>({d,v}));
   if(!data.length){svg.innerHTML='';return;}
   const maxA=Math.max(...data.map(d=>Math.abs(d.v)),1),mid=35,maxH=30,tip=$('ts-f-tip');
-  svg.innerHTML=`<rect id="ts-f-band" y="2" width="20" height="66" fill="rgba(148,163,184,0.18)" rx="3" opacity="0"/><line x1="0" y1="${mid}" x2="250" y2="${mid}" stroke="#dde3ee" stroke-width="1"/>`+data.map((it,i)=>{const x=4+i*24,h=Math.min(maxH,Math.max(2,Math.round(Math.abs(it.v)/maxA*maxH))),y=it.v>=0?(mid-h):mid,c=it.v>0?'var(--green)':it.v<0?'var(--red)':'#94a3b8';return `<rect x="${x}" y="${y}" width="16" height="${h}" rx="2" fill="${c}"/>`;}).join('');
+  svg.innerHTML=`<rect id="ts-f-band" y="2" width="20" height="66" fill="rgba(148,163,184,0.18)" rx="3" opacity="0"/>`+data.map((it,i)=>{const x=4+i*24,h=Math.min(maxH,Math.max(2,Math.round(Math.abs(it.v)/maxA*maxH))),y=it.v>=0?(mid-h):mid,c=it.v>0?'var(--green)':it.v<0?'var(--red)':'#94a3b8';return `<rect x="${x}" y="${y}" width="16" height="${h}" rx="2" fill="${c}"/>`;}).join('');
   svg.onmousemove=e=>{const r=svg.getBoundingClientRect(),i=Math.max(0,Math.min(data.length-1,Math.floor((e.clientX-r.left)*(250/r.width)/24))),it=data[i];if(!it||!tip)return;const dp=(it.d||'').split('-').reverse().join('/'),vT=(it.v/1e9).toFixed(2)+' tỷ',b=$('ts-f-band');tip.innerHTML=`<div>Ngày: <b>${dp}</b></div><div>Giá trị ròng: <b style="color:${it.v>=0?'var(--green)':'var(--red)'}">${(it.v>0?'+':'')+vT}</b></div>`;tip.style.display='block';tip.style.top='2px';if(i<=4){tip.style.left=(4+i*24+26)+'px';tip.style.right='auto';}else{tip.style.right=(250-(4+i*24)+10)+'px';tip.style.left='auto';}if(b){b.setAttribute('x',4+i*24-2);b.setAttribute('opacity','1');}};
   svg.onmouseleave=()=>{if(tip)tip.style.display='none';const b=$('ts-f-band');if(b)b.setAttribute('opacity','0');};
 }
@@ -9805,6 +10079,7 @@ function _updateStockFund(sym){
 function _updateTradeSidebar(d){
   if(!DOM.tsSidebar||!DOM.tsSidebar.classList.contains('on'))return;
   const sym=_liteSymbol, name=d?.name||sym, ex=d?.ex?(d.ex==='HOSE'?'HSX':d.ex):'HSX', isIdx=_isIdx(sym);
+  if(_tsTab==='news'&&_tsNewsSym!==(sym||'MARKET').toUpperCase())_tsLoadNews(false);
   const rowLim=$('ts-ceil')?.closest('.ts-row'),rowVal=$('ts-val-str')?.closest('.ts-row'),secDepth=$('ts-depth-body')?.closest('.ts-sec'),secActive=$('ts-bar-bu')?.closest('.ts-sec'),rowFRow=$('ts-f-buy')?.closest('.ts-row'),secFund=$('ts-sec-fund'),secBl=$('ts-sec-bl');
   if(rowLim)rowLim.style.display=isIdx?'none':'';if(rowVal)rowVal.style.display=isIdx?'none':'';if(secDepth)secDepth.style.display=isIdx?'none':'';if(secActive)secActive.style.display=isIdx?'none':'';if(rowFRow)rowFRow.style.display='';if(secFund)secFund.style.display=isIdx?'none':'';if(secBl)secBl.style.display=isIdx?'none':'';if(!isIdx&&sym)_updateStockFund(sym);
   const nameEl=$('ts-name'), subEl=$('ts-sub'), pEl=$('ts-price'), chgEl=$('ts-chg');
@@ -9845,10 +10120,70 @@ function _updateTradeSidebar(d){
   const curD=d?.date?String(d.date).slice(0,10):'',exp=isIdx?(Date.now()-(fh?.ts||0)>300000):(curD&&fh?.dt?fh.dt!==curD:Date.now()-(fh?.ts||0)>43200000);if(!fh||exp){if(!fh){const sc=$('ts-f-chart');if(sc)sc.innerHTML='';}_foreignHistCache.set(sym,{list:fh?.list||[],ts:Date.now(),dt:curD});fetch('/api/stock_foreign_10d/'+encodeURIComponent(sym)).then(r=>r.json()).then(j=>{const list=j.data||[];_foreignHistCache.set(sym,{list,ts:Date.now(),dt:curD});if(DOM.tsSidebar?.classList.contains('on')&&_liteSymbol===sym){if(isIdx&&list.length){const lF=list[list.length-1],iB=lF.buyVal||0,iS=lF.sellVal||0,iN=lF.netVal??(iB-iS);$('ts-f-buy').textContent=_fmtT(iB);$('ts-f-sell').textContent=_fmtT(iS);netEl.textContent=(iN>0?'+':'')+_fmtT(iN);netEl.className=iN>0?'ts-green':iN<0?'ts-red':'';}_renderForeign10dChart(sym,list,isIdx?(list[list.length-1]?.netVal??net):net,d?.date);}}).catch(()=>{_foreignHistCache.delete(sym);});}
   if(fh?.list?.length)_renderForeign10dChart(sym,fh.list,net,d?.date);
 }
+// --- SIDEBAR NEWS TAB (cụm độc lập) ---
+let _tsTab='trade',_tsNewsMode='sym',_tsNewsCat='all',_tsNewsSym='',_tsNewsData=null,_tsModUrl='',_tsModTitle='';const _tsNewsCache=new Map();
+const _tsEsc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const _tsDoc=(f,h)=>{f.setAttribute('sandbox','');f.srcdoc=`<body style="font-family:system-ui;padding:24px;color:#475569;font-size:13px">${h}</body>`;};
+function _tsRenderNews(){
+  const el=$('ts-news-list'),bS=$('ts-news-btn-sym'),bM=$('ts-news-btn-mkt'),sym=(_liteSymbol||'').toUpperCase();
+  if(bS){bS.textContent=sym?`Mã ${sym}`:'Theo mã';bS.classList.toggle('on',_tsNewsMode==='sym');}
+  if(bM)bM.classList.toggle('on',_tsNewsMode==='mkt');
+  $('ts-news-cats')?.querySelectorAll('.ts-news-cat').forEach(b=>b.classList.toggle('on',b.dataset.cat===_tsNewsCat));
+  if(!el)return;
+  if(!_tsNewsData){el.innerHTML='<div class="ts-news-empty">Đang tải tin tức...</div>';return;}
+  const raw=_tsNewsMode==='mkt'?(_tsNewsData.mkt_items||[]):(_tsNewsData.sym_items||[]);
+  const list=_tsNewsCat==='all'?raw:raw.filter(it=>it.cat===_tsNewsCat);
+  if(!list.length){el.innerHTML=_tsNewsMode==='sym'?`<div class="ts-news-empty">Chưa có tin gần đây cho <b>${_tsEsc(sym)}</b>.<br><button type="button" class="ts-news-mode" data-go-mkt="1" style="margin-top:6px;padding:0 8px">Xem Toàn thị trường</button></div>`:'<div class="ts-news-empty">Không có tin phù hợp bộ lọc.</div>';return;}
+  const catL={dividends:'Cổ tức',earnings:'KQKD',macro:'Vĩ mô',corporate:'DN'},sCol={pos:'#16a34a',neg:'#dc2626'};
+  const _ago=ts=>{if(!ts)return'';const d=Math.floor((Date.now()+252e5)/864e5)-Math.floor((ts+252e5)/864e5);if(d>0)return`${d} ngày trước`;const m=Math.floor((Date.now()-ts)/6e4);return m<1?'vừa xong':m<60?`${m} phút trước`:`${Math.floor(m/60)} giờ trước`;};
+  const _clk='<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>';
+  el.innerHTML=list.map(it=>`<a class="ts-news-item" href="${_tsEsc(it.url)}" target="_blank" rel="noopener noreferrer"><div class="ts-news-m"><span class="ts-news-ml"><span class="ts-news-src">${_tsEsc(it.src)}</span>${it.ts?`<span class="ts-news-ago">${_clk}${_ago(it.ts)}</span>`:''}${it.time?`<span class="ts-news-dt">(${_tsEsc(it.time.replace(' ',' · '))})</span>`:''}</span><span>${_tsEsc(catL[it.cat]||'Tin')}</span></div><div class="ts-news-t">${sCol[it.sent]?`<span class="ts-news-dot" style="background:${sCol[it.sent]}"></span>`:''}${_tsEsc(it.title)}</div></a>`).join('');
+}
+function _tsLoadNews(force){
+  if(_tsTab!=='news'||!DOM.tsSidebar?.classList.contains('on'))return;
+  const sym=(_liteSymbol||'MARKET').toUpperCase(),c=_tsNewsCache.get(sym);
+  if(!force&&c&&Date.now()-c.ts<180000){_tsNewsSym=sym;_tsNewsData=c.data;_tsRenderNews();return;}
+  _tsNewsSym=sym;_tsNewsData=null;_tsRenderNews();
+  fetch('/api/market_news?symbol='+encodeURIComponent(sym)+(force?'&force=1':'')).then(r=>r.json()).then(j=>{if(j?.ok){_tsNewsCache.set(sym,{ts:Date.now(),data:j});if((_liteSymbol||'MARKET').toUpperCase()===sym){_tsNewsData=j;_tsRenderNews();}}}).catch(()=>{if($('ts-news-list'))$('ts-news-list').innerHTML='<div class="ts-news-empty">Lỗi tải tin tức.</div>';});
+}
+function _tsSetTab(tab){
+  _tsTab=tab==='news'?'news':'trade';
+  $('ts-pane-trade').style.display=_tsTab==='trade'?'':'none';$('ts-pane-news').style.display=_tsTab==='news'?'':'none';
+  $('ts-tabs')?.querySelectorAll('.ts-tab').forEach(b=>b.classList.toggle('on',b.dataset.tsTab===_tsTab));
+  DOM.tsSidebar?.classList.toggle('ts-news-on',_tsTab==='news');
+  if(_tsTab==='news')_tsLoadNews(false);
+}
+function _tsOpenNews(url,title,forceReader=false){
+  const mod=$('ts-nmod'),frm=$('ts-nfrm'),rBtn=$('ts-nreader');if(!mod||!frm||!url)return;
+  const _raw=u=>{rBtn?.classList.remove('on');frm.removeAttribute('sandbox');frm.removeAttribute('srcdoc');frm.src=u;};
+  const _msg=h=>{rBtn?.classList.remove('on');_tsDoc(frm,h);};
+  _tsModUrl=url;_tsModTitle=title||'Tin tức';if($('ts-nttl'))$('ts-nttl').textContent=_tsModTitle;if($('ts-nopen'))$('ts-nopen').href=url;
+  mod.classList.add('on');
+  if(!forceReader&&/\.pdf(\?|$)/i.test(url))return _raw(url);
+  rBtn?.classList.toggle('on',forceReader);_tsDoc(frm,forceReader?'Đang tải chế độ đọc gọn...':'Đang mở bài viết...');
+  fetch('/api/news_article?url='+encodeURIComponent(url)+(forceReader?'&force=1':'')).then(r=>r.json()).then(j=>{
+    if(_tsModUrl!==url)return;
+    if(j?.ok&&(j.kind==='pdf'||j.kind==='iframe'))return _raw(j.url||url);
+    if(j?.ok&&j.html){rBtn?.classList.add('on');frm.setAttribute('sandbox','');frm.srcdoc=j.html;return;}
+    _msg('Trang báo này chặn nhúng trực tiếp. Nhấn <b>Mở web ↗</b> ở góc trên để đọc.');
+  }).catch(()=>{if(_tsModUrl===url)_msg('Không tải được nội dung. Nhấn <b>Mở web ↗</b> ở góc trên.');});
+}
+function _tsCloseNews(){const f=$('ts-nfrm');_tsModUrl='';$('ts-nmod')?.classList.remove('on');if(f){f.removeAttribute('srcdoc');f.src='about:blank';}}
+$('ts-tabs')?.addEventListener('click',e=>{const b=e.target.closest('.ts-tab');if(b)_tsSetTab(b.dataset.tsTab);});
+$('ts-pane-news')?.addEventListener('click',e=>{
+  const t=e.target,a=t.closest('a.ts-news-item'),c=t.closest('.ts-news-cat');
+  if(a&&!e.metaKey&&!e.ctrlKey&&!e.shiftKey){e.preventDefault();_tsOpenNews(a.getAttribute('href'),a.querySelector('.ts-news-t')?.textContent?.trim());}
+  else if(t.id==='ts-news-btn-sym'){_tsNewsMode='sym';_tsRenderNews();}
+  else if(t.id==='ts-news-btn-mkt'||t.dataset.goMkt){_tsNewsMode='mkt';_tsRenderNews();}
+  else if(t.id==='ts-news-refresh')_tsLoadNews(true);
+  else if(c){_tsNewsCat=c.dataset.cat;_tsRenderNews();}
+});
+$('ts-nmod')?.addEventListener('click',e=>{if(e.target===e.currentTarget||e.target.id==='ts-nclose')_tsCloseNews();else if(e.target.id==='ts-nreader'&&_tsModUrl)_tsOpenNews(_tsModUrl,_tsModTitle,!$('ts-nreader')?.classList.contains('on'));});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&$('ts-nmod')?.classList.contains('on'))_tsCloseNews();});
 function _toggleTradeSidebar(){
   const on=DOM.tsSidebar.classList.toggle('on');DOM.liteChartFrame.classList.toggle('trade-sidebar-on',on);DOM.tsToggleBtn.classList.toggle('on',on);
   localStorage.setItem('dashboard_trade_sidebar',on?'1':'0');_liteApplyChartSizes();resizeLiteDrawCanvas();redrawLiteDrawings();
-  if(on)_updateTradeSidebar(window._lastHmapData?.[_liteSymbol]);
+  if(on){_updateTradeSidebar(window._lastHmapData?.[_liteSymbol]);if(_tsTab==='news')_tsLoadNews(false);}
 }
 DOM.tsToggleBtn?.addEventListener('click',e=>{e.stopPropagation();_toggleTradeSidebar();});$('ts-bl-toggle')?.addEventListener('click',()=>{const b=$('ts-bl-body'),a=$('ts-bl-arrow');if(!b)return;const open=b.style.display==='none';b.style.display=open?'block':'none';if(a)a.textContent=open?'▼':'▶';});
 if(localStorage.getItem('dashboard_trade_sidebar')==='1'){DOM.tsSidebar.classList.add('on');DOM.liteChartFrame.classList.add('trade-sidebar-on');DOM.tsToggleBtn.classList.add('on');if(window._lastHmapData?.[_liteSymbol])_updateTradeSidebar(window._lastHmapData[_liteSymbol]);}
@@ -10127,7 +10462,9 @@ async function init(){
   setInterval(fetchHealth,HEALTH_TTL*1000);
   setInterval(()=>pollAlertFeed(true),ALERT_POLL_SEC*1000);
   setInterval(_liteQuietRefreshChart,LITE_CHART_AUTOREFRESH_SEC*1000);
-  setInterval(async()=>{const p=document.querySelector('.indices-panel');if(!p||p.offsetParent===null)return;try{const j=await fetch('/api/quote_extra?syms=GOLD,BTC,DJI').then(r=>r.json());if(j?.data){window._lastHmapData=Object.assign({},window._lastHmapData,j.data);if(window._lastIdxRes)renderIndices(window._lastIdxRes);}}catch(e){}},60000);
+  let _lastGlobalAt=Date.now();
+  const _refreshGlobalCards=async()=>{const p=document.querySelector('.indices-panel');if(document.hidden||!p||p.offsetParent===null)return;_lastGlobalAt=Date.now();try{const j=await fetch('/api/quote_extra?syms=GOLD,BTC,DJI,DXY,WTI,BRENT').then(r=>r.json());if(j?.data){window._lastHmapData=Object.assign({},window._lastHmapData,j.data);if(window._lastIdxRes)renderIndices(window._lastIdxRes);}}catch(e){}};
+  setInterval(_refreshGlobalCards,60000);
   let _off=false;
   const _checkConn=async()=>{
     if(document.hidden&&!_off)return;
@@ -10141,6 +10478,8 @@ async function init(){
     if(!document.hidden){
       _suppressFlashUntil=Date.now()+10000;
       _checkConn();
+      if(Date.now()-_lastGlobalAt>=60000)_refreshGlobalCards();
+      if(_mktLoaded&&Date.now()-_lastMktAt>=MKT_AUTO_REFRESH_MS)mktRefreshAll();
       if(_pendingHmapData){
         renderHeatmap(_pendingHmapData);if(DOM.tsSidebar?.classList.contains('on'))_updateTradeSidebar(_pendingHmapData[_liteSymbol]);if(typeof _liteSyncLive==='function')_liteSyncLive(_pendingHmapData[_liteSymbol]);
         const activeTab=DOM.triTabs?.querySelector('.tri-tab.on')?.dataset.tab;
