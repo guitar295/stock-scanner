@@ -1561,7 +1561,7 @@ def sync_heatmap_to_history(h_data: dict):
     now_time = int(now_vn.strftime("%H%M%S"))
     default_date = _expected_last_session(now_vn.date(), now_time)
     for symbol, row in h_data.items():
-        if symbol not in history_cache:
+        if symbol not in history_cache or symbol in INDEX_SYMBOLS:
             continue
         try:
             bar_date_str = row.get('date')
@@ -2372,7 +2372,7 @@ def run_scan_cycle(symbols: list, now_time: int, alerted_today: dict, momentum_t
                     last_bar_update[s] = time.time()
                 except Exception: pass
 
-    threading.Thread(target=lambda: (_fallback_fetch(missing_extra), [ensure_symbol_live_in_cache(i) for i in ("VNINDEX", "VN30", "HNX", "UPCOM")]), daemon=True).start()
+    threading.Thread(target=lambda: ([ensure_symbol_live_in_cache(i) for i in ("VNINDEX", "VN30", "HNX", "UPCOM")], _fallback_fetch(missing_extra)), daemon=True).start()
 
     if missing_scan:
         _fallback_fetch(missing_scan)

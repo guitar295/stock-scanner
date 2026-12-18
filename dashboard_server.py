@@ -927,7 +927,7 @@ _VPA_FLAG_COLOR = {1: "#254fcc", 2: "#00ffe5"}
 
 _LITE_CHART_CACHE_TTL = 120
 _LITE_CHART_CACHE_MAX = 30
-_lite_chart_cache: dict = {}
+_lite_chart_cache, _lite_chart_inflight = {}, {}
 _lite_chart_cache_lock = threading.Lock()
 
 JOURNAL_DATA_DIR = Path(_DASHBOARD_DATA_DIR)
@@ -2202,28 +2202,34 @@ def api_lightweight_chart(symbol):
 
     with _lite_chart_cache_lock:
         entry = _lite_chart_cache.get(cache_key)
-        if not entry or now_ts - entry.get("ts", 0) >= ttl:
-            _lite_chart_cache[cache_key] = {"payload": (entry["payload"] if entry else {"candles": [], "volume": []}), "ts": now_ts + 10}
-            entry = None
+        if entry and (now_ts - entry.get("ts", 0)) < ttl and entry.get("payload", {}).get("candles"):
+            return jsonify(_attach_rs_payload(entry["payload"], symbol))
+        ev = _lite_chart_inflight.get(cache_key)
+        if owner := (ev is None): ev = _lite_chart_inflight[cache_key] = threading.Event()
 
-    if entry and (now_ts - entry.get("ts", 0)) < ttl:
-        return jsonify(_attach_rs_payload(entry["payload"], symbol))
-
-    dchart_data, err = fetch_chart_candles(symbol, tf, limit)
-    if not err and dchart_data and dchart_data.get("candles"):
-        dchart_data["has_more"] = True
+    err = None
+    if not owner:
+        ev.wait(timeout=12)
         with _lite_chart_cache_lock:
-            if len(_lite_chart_cache) >= _LITE_CHART_CACHE_MAX and cache_key not in _lite_chart_cache:
-                oldest_k = min(_lite_chart_cache, key=lambda k: _lite_chart_cache[k].get("ts", 0))
-                _lite_chart_cache.pop(oldest_k, None)
-            _lite_chart_cache[cache_key] = {"payload": dchart_data, "ts": now_ts}
-        return jsonify(_attach_rs_payload(dchart_data, symbol))
+            if (e2 := _lite_chart_cache.get(cache_key)) and e2.get("payload", {}).get("candles"):
+                return jsonify(_attach_rs_payload(e2["payload"], symbol))
+    else:
+        try:
+            dchart_data, err = fetch_chart_candles(symbol, tf, limit)
+            if not err and dchart_data and dchart_data.get("candles"):
+                dchart_data["has_more"] = True
+                with _lite_chart_cache_lock:
+                    if len(_lite_chart_cache) >= _LITE_CHART_CACHE_MAX and cache_key not in _lite_chart_cache:
+                        _lite_chart_cache.pop(min(_lite_chart_cache, key=lambda k: _lite_chart_cache[k].get("ts", 0)), None)
+                    _lite_chart_cache[cache_key] = {"payload": dchart_data, "ts": time.time()}
+                return jsonify(_attach_rs_payload(dchart_data, symbol))
+        finally:
+            with _lite_chart_cache_lock:
+                if done := _lite_chart_inflight.pop(cache_key, None): done.set()
 
-    if entry and entry.get("payload"):
+    if entry and entry.get("payload", {}).get("candles"):
         return jsonify(_attach_rs_payload(entry["payload"], symbol))
-
-    return jsonify({"error": "data_unavailable", "symbol": symbol,
-                    "detail": err or "no_data"}), 502
+    return jsonify({"error": "data_unavailable", "symbol": symbol, "detail": err or "no_data"}), 502
 
 @app.route("/api/cache_info")
 def api_cache_info():
@@ -3344,6 +3350,7 @@ html.chart-popout-mode .lite-chart-frame{
 .lite-chart-frame.fireant-mode .lite-fireant-iframe{z-index:6;visibility:visible;opacity:1;pointer-events:auto}
 .lite-groups-sidebar.on~.lite-vietstock-iframe,.lite-groups-sidebar.on~.lite-fireant-iframe{left:180px;width:calc(100% - 180px)}
 .lite-chart-title{position:absolute;top:8px;left:10px;z-index:3;font-family:var(--font-mono);font-size:11px;color:#111827;white-space:nowrap;background:rgba(255,255,255,.78);padding:2px 5px;border-radius:4px;pointer-events:none;transition:left .15s}
+.lite-chart-title::after{content:'\200B';width:0;height:22px;box-sizing:border-box;display:inline-flex;align-items:center;font-family:var(--font-ui);font-size:10px;font-weight:800;border-top:1px solid transparent;border-bottom:1px solid transparent}
 .lite-chart-signal{position:absolute;top:29px;left:10px;z-index:3;display:none;align-items:center;gap:6px;line-height:1;background:rgba(255,255,255,.78);padding:4px 8px;border-radius:6px;pointer-events:none;transition:left .15s}
 .lite-chart-signal.on{display:flex}
 /* Khi sidebar nhóm ngành mở, dịch title/tín hiệu sang phải để không bị cột che mất */
@@ -4841,7 +4848,7 @@ let _liteLoadingMore=false;    // đang fetch lazy-load, tránh gọi chồng
 let _liteOldestDate=null;      // date của bar đầu tiên đang có ('YYYY-MM-DD')
 let _liteChartLoading=false,_liteLazyDebounce=null;   // đang load chart lần đầu — block _liteFetchMoreHistory
 // Cấu hình chung rightPriceScale (borderColor, minimumWidth) dùng cho cả 3 chart; chỉ scaleMargins/autoScale khác nhau nên để riêng.
-const LITE_PRICE_SCALE_BASE={borderColor:'#dde3ee',minimumWidth:80};
+const LITE_PRICE_SCALE_BASE={borderColor:'#dde3ee',minimumWidth:70};
 // Resize khung 3 chart theo clientWidth/Height — dùng chung cho resize listener và _liteRelayoutViewport().
 function _liteApplyChartSizes(){
   if(_liteChart&&DOM.liteChart)_liteChart.applyOptions({width:DOM.liteChart.clientWidth,height:DOM.liteChart.clientHeight});
@@ -4912,7 +4919,7 @@ function initLiteChart(){
     if(DOM.liteXhairTime)DOM.liteXhairTime.style.display='none';
   };
   _liteMoveXhair=function(x,y,priceTxt,timeTxt){
-    const pW=(_liteChart&&_liteChart.paneSize?_liteChart.paneSize().width:0)||(DOM.liteChart?DOM.liteChart.clientWidth-((_liteChart&&_liteChart.priceScale&&_liteChart.priceScale('right').width())||80):0);if(pW&&(x<0||x>pW)){_liteHideXhair();return;}
+    const pW=(_liteChart&&_liteChart.paneSize?_liteChart.paneSize().width:0)||(DOM.liteChart?DOM.liteChart.clientWidth-((_liteChart&&_liteChart.priceScale&&_liteChart.priceScale('right').width())||70):0);if(pW&&(x<0||x>pW)){_liteHideXhair();return;}
     const bEl=(DOM.liteMacdChart&&DOM.liteMacdChart.style.display!=='none')?DOM.liteMacdChart:((DOM.liteRsiChart&&DOM.liteRsiChart.style.display!=='none')?DOM.liteRsiChart:DOM.liteChart), bChart=(bEl===DOM.liteMacdChart)?_liteMacdChart:((bEl===DOM.liteRsiChart)?_liteRsiChart:_liteChart);
     const bY=(bEl?bEl.offsetTop:0)+((bChart&&bChart.paneSize)?bChart.paneSize().height:(bEl?bEl.clientHeight-26:0));
     if(DOM.liteXhairV){DOM.liteXhairV.style.left=x+'px';if(bY)DOM.liteXhairV.style.height=bY+'px';DOM.liteXhairV.style.display='block';}
@@ -5202,7 +5209,7 @@ function _liteUpdateCompareBadge(){
   if(!_liteCompareSeries||!_liteCompareData.length||!DOM.liteCompareBadge){if(DOM.liteCompareBadge)DOM.liteCompareBadge.style.display='none';return;}
   const last=_liteCompareData[_liteCompareData.length-1],y=_liteCompareSeries.priceToCoordinate(last.value);
   if(y===null||!Number.isFinite(y)||y<0||y>(DOM.liteChart?.clientHeight||500)){DOM.liteCompareBadge.style.display='none';return;}
-  const psW=_liteChart?.priceScale('right')?.width()||80,sbW=(DOM.liteChartFrame?.classList.contains('trade-sidebar-on')&&DOM.tsSidebar?.classList.contains('on'))?(DOM.tsSidebar.offsetWidth||250):0,col=_liteIndColors.compare||'#f59b00';DOM.liteCompareBadge.style.background=col;DOM.liteCompareBadge.innerHTML=`<span style="position:absolute;right:100%;top:0;background:${col};padding:1px 0 1px 5px;border-radius:3px 0 0 3px">${_liteCompareSym}</span>:<span style="position:absolute;left:100%;top:0;background:${col};padding:1px 5px 1px 0;border-radius:0 3px 3px 0">${fmtLiteNum(last.value)}</span>`;DOM.liteCompareBadge.style.right=`${psW+sbW}px`;DOM.liteCompareBadge.style.top=`${Math.round(y-9)}px`;DOM.liteCompareBadge.style.display='block';
+  const psW=_liteChart?.priceScale('right')?.width()||70,sbW=(DOM.liteChartFrame?.classList.contains('trade-sidebar-on')&&DOM.tsSidebar?.classList.contains('on'))?(DOM.tsSidebar.offsetWidth||250):0,col=_liteIndColors.compare||'#f59b00';DOM.liteCompareBadge.style.background=col;DOM.liteCompareBadge.innerHTML=`<span style="position:absolute;right:100%;top:0;background:${col};padding:1px 0 1px 5px;border-radius:3px 0 0 3px">${_liteCompareSym}</span>:<span style="position:absolute;left:100%;top:0;background:${col};padding:1px 5px 1px 0;border-radius:0 3px 3px 0">${fmtLiteNum(last.value)}</span>`;DOM.liteCompareBadge.style.right=`${psW+sbW}px`;DOM.liteCompareBadge.style.top=`${Math.round(y-9)}px`;DOM.liteCompareBadge.style.display='block';
 }
 function _liteUpdateCompareLive(){if(!_liteChecked('compare')||!_liteCompareSeries||!_liteCompareData.length)return;const le=_getLiveEntry(_liteCompareSym||'VNINDEX');if(le?.price){const l=_liteCompareData[_liteCompareData.length-1];l.value=le.price;_liteCompareSeries.update(l);_liteUpdateCompareBadge();}}
 let _liteHistorySignals=[], _liteCurrentSignal=null, _liteChartApiSignal=null;
@@ -5951,7 +5958,7 @@ function _liteTimeToX(t){
 }
 function _liteMainPlotWidth(){
   const w=DOM.liteChart?.clientWidth||0;
-  let axisW=64;
+  let axisW=70;
   try{
     const psW=_liteChart&&_liteChart.priceScale('right')&&_liteChart.priceScale('right').width();
     if(Number.isFinite(psW)&&psW>0)axisW=psW;
@@ -7373,8 +7380,8 @@ function _liteApplyChartPayload(j,s,skipPopoutSync){
   }
   if(DOM.liteAlertSymbol)DOM.liteAlertSymbol.value=_liteSymbol;
   _liteRsScore=(!j.is_global&&j.rs!=null&&Number.isFinite(Number(j.rs)))?Number(j.rs):null;
-  const rawCandles=j.candles||[];
-  if(!j.is_global&&rawCandles.length){const le=_getLiveEntry(s),lp=le?.price; if(lp){const L=rawCandles[rawCandles.length-1],rawT=Array.isArray(L)?L[0]:L.time,isToday=typeof rawT==='number'?(new Date(rawT*1000).toLocaleDateString('sv')===le?.date):(le?.date&&liteTimeKey(rawT).startsWith(le.date)); if(isToday){Array.isArray(L)?(L[4]=lp):(L.close=lp);}}}
+  const rawCandles=j.candles||[];if(!rawCandles.length){DOM.liteChartEmpty.textContent='Không có dữ liệu cho '+s;DOM.liteChartEmpty.style.display='flex';return;}
+  if(!j.is_global){const le=_getLiveEntry(s),lp=le?.price; if(lp){const L=rawCandles[rawCandles.length-1],rawT=Array.isArray(L)?L[0]:L.time,isToday=typeof rawT==='number'?(new Date(rawT*1000).toLocaleDateString('sv')===le?.date):(le?.date&&liteTimeKey(rawT).startsWith(le.date)); if(isToday){Array.isArray(L)?(L[4]=lp):(L.close=lp);}}}
   _liteData=new Array(rawCandles.length);
   for(let i=0;i<rawCandles.length;i++){
     const raw=rawCandles[i];
@@ -10449,7 +10456,6 @@ async function init(){
     await Promise.all([fetchSigs(),fetchHmap(),_loadStockInfoBundle()]);
     _lgFillMissingQuotes(true);
     setInterval(fetchSigs,SIG_TTL*1000);
-    setInterval(fetchHmap,HMAP_TTL*1000);
     setInterval(_liteQuietRefreshChart,LITE_CHART_AUTOREFRESH_SEC*1000);
     return;
   }
