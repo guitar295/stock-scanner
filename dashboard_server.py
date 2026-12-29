@@ -571,7 +571,9 @@ def api_proprietary_flow():
 
 def _save_stock_info_to_disk():
     try:
-        tmp = _STOCK_INFO_CACHE_FILE + ".tmp"; os.makedirs(os.path.dirname(_STOCK_INFO_CACHE_FILE), exist_ok=True); (open(tmp, "w", encoding="utf-8").write(json.dumps({"version": 4, "date": _stock_info_cache.get("date"), "bl_month": _stock_info_cache.get("bl_month"), "updated_at": datetime.now(TZ_VN).strftime('%Y-%m-%d %H:%M:%S'), "symbols": _stock_info_cache.get("symbols", {})}, ensure_ascii=False)))
+        tmp = _STOCK_INFO_CACHE_FILE + ".tmp"; os.makedirs(os.path.dirname(_STOCK_INFO_CACHE_FILE), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": 4, "date": _stock_info_cache.get("date"), "bl_month": _stock_info_cache.get("bl_month"), "updated_at": datetime.now(TZ_VN).strftime('%Y-%m-%d %H:%M:%S'), "symbols": _stock_info_cache.get("symbols", {})}, f, ensure_ascii=False)
         os.replace(tmp, _STOCK_INFO_CACHE_FILE)
     except Exception as e: print(f"  [Dashboard] ⚠️  Lưu STOCK_INFO cache xuống đĩa lỗi: {e}")
 
@@ -1666,7 +1668,7 @@ def api_quote_extra():
         need_fetch = []
         for s in syms:
             if s not in _extra_quote_cache or now - _extra_quote_cache[s].get("ts", 0) > EXTRA_QUOTE_TTL_SEC:
-                need_fetch.append(s); _extra_quote_cache[s] = {"ts": now + 10}
+                need_fetch.append(s); _extra_quote_cache[s] = {**_extra_quote_cache.get(s, {}), "ts": now + 10}
     if need_fetch:
         try:
             vn = [s for s in need_fetch if s not in _GLOBAL_MAP]
@@ -1687,7 +1689,7 @@ def api_quote_extra():
     with _extra_quote_lock:
         data = {
             s: {k: val for k, val in _extra_quote_cache[s].items() if k != "ts"}
-            for s in syms if s in _extra_quote_cache
+            for s in syms if s in _extra_quote_cache and "price" in _extra_quote_cache[s]
         }
     return jsonify({"data": _json_safe(data)})
 
@@ -1821,15 +1823,22 @@ def _default_calc_signals(df):
 # --- GLOBAL ASSETS CHARTS (GOLD / BTC / DJI / DXY / OIL) ---
 _GLOBAL_MAP = {'GOLD': 'GC=F', 'GOL': 'GC=F', 'GOD': 'GC=F', 'XAU': 'GC=F', 'VANG': 'GC=F', 'BTC': 'BTC-USD', 'BITCOIN': 'BTC-USD', 'DJI': '^DJI', 'US30': '^DJI', 'DOWJONES': '^DJI', 'DXY': 'DX-Y.NYB', 'WTI': 'CL=F', 'USOIL': 'CL=F', 'BRENT': 'BZ=F', 'UKOIL': 'BZ=F', 'USDVND': 'VND=X'}
 _global_cache_file = os.path.join(_DASHBOARD_DATA_DIR, "global_chart_cache.json")
-_global_cache, _global_lock = {}, threading.Lock()
+_global_cache, _global_lock, _global_disk_lock, _global_last_disk_save = {}, threading.Lock(), threading.Lock(), 0.0
 if os.path.exists(_global_cache_file):
-    try: _global_cache = json.load(open(_global_cache_file, encoding='utf-8'))
+    try:
+        with open(_global_cache_file, encoding='utf-8') as f: _global_cache = json.load(f)
+        if _global_cache: _global_last_disk_save = time.time()
     except Exception: pass
 
-def _save_global_cache_to_disk():
+def _save_global_cache_to_disk(snapshot=None):
     try:
-        with open(_global_cache_file + ".tmp", "w", encoding="utf-8") as f: json.dump(_global_cache, f, ensure_ascii=False)
-        os.replace(_global_cache_file + ".tmp", _global_cache_file)
+        if snapshot is None:
+            with _global_lock: snapshot = dict(_global_cache)
+        with _global_disk_lock:
+            os.makedirs(os.path.dirname(_global_cache_file), exist_ok=True)
+            tmp = _global_cache_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f: json.dump(snapshot, f, ensure_ascii=False)
+            os.replace(tmp, _global_cache_file)
     except Exception: pass
 
 def _fetch_global_chart(sym, tf='1D', limit=800, before_date=None):
@@ -1843,6 +1852,7 @@ def _fetch_global_chart(sym, tf='1D', limit=800, before_date=None):
         if need_fetch: _global_cache.setdefault(raw_sym, {'daily': []})['ts'] = now + 10
     if need_fetch:
         def _fetch():
+            global _global_last_disk_save
             import urllib.request
             url = f'https://query1.finance.yahoo.com/v8/finance/chart/{raw_sym}?interval=1d&range=20y'
             req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
@@ -1851,8 +1861,12 @@ def _fetch_global_chart(sym, tf='1D', limit=800, before_date=None):
                 ts, q = res.get('timestamp') or [], res['indicators']['quote'][0]
                 daily = [{'time': datetime.fromtimestamp(ts[i]).strftime('%Y-%m-%d'), 'open': round(q['open'][i] or q['close'][i], 2), 'high': round(q['high'][i] or q['close'][i], 2), 'low': round(q['low'][i] or q['close'][i], 2), 'close': round(q['close'][i], 2), 'volume': q['volume'][i] or 0} for i in range(len(ts)) if q['close'][i] is not None]
                 with _global_lock:
-                    _global_cache[raw_sym] = {'daily': daily, 'ts': time.time()}
-                    _save_global_cache_to_disk()
+                    now_save = time.time()
+                    _global_cache[raw_sym] = {'daily': daily, 'ts': now_save}
+                    need_save = not os.path.exists(_global_cache_file) or now_save - _global_last_disk_save >= 300.0
+                    if need_save: _global_last_disk_save = now_save
+                    snap = dict(_global_cache) if need_save else None
+                if snap is not None: _save_global_cache_to_disk(snap)
             except Exception: pass
         threading.Thread(target=_fetch, daemon=True).start() if has_data else _fetch()
     with _global_lock: raw_daily = list((_global_cache.get(raw_sym) or {}).get('daily') or [])
@@ -2252,7 +2266,10 @@ def api_status():
 @app.route("/api/config")
 def api_config():
     try:
-        import scanner_full as sf
+        import sys
+        sf = sys.modules.get('scanner_full') or sys.modules.get('__main__')
+        if not hasattr(sf, 'SESSION_MORNING_START'):
+            import scanner_full as sf
         m_start = getattr(sf, 'SESSION_MORNING_START', 85500)
         m_end   = getattr(sf, 'SESSION_MORNING_END', 113000)
         a_start = getattr(sf, 'SESSION_AFTERNOON_START', 130000)
@@ -2638,39 +2655,56 @@ def api_journal_delete_image(image_id):
         (JOURNAL_UPLOAD_DIR / img["filename"]).unlink(missing_ok=True)
     except Exception:
         pass
+    return jsonify({"ok": True})
+
+_GZ_RESP_CACHE, _GZ_RESP_LOCK = {}, threading.Lock()
+
+def _cached_gz_resp(key, sig, get_raw, ctype, cache_ctrl="no-cache", cors=False):
+    accept_gz = "gzip" in (request.headers.get("Accept-Encoding", "") or "").lower()
+    with _GZ_RESP_LOCK: ent = _GZ_RESP_CACHE.get(key)
+    if not ent or ent[0] != sig:
+        raw = get_raw()
+        gz = gzip.compress(raw, compresslevel=6) if len(raw) >= _GZIP_MIN_BYTES else None
+        ent = (sig, raw if key in ("/", "js") else None, gz if gz and len(gz) < len(raw) else None)
+        with _GZ_RESP_LOCK: _GZ_RESP_CACHE[key] = ent
+    use_gz, raw, gz = accept_gz and ent[2] is not None, ent[1], ent[2]
+    if not use_gz and raw is None: return None
+    resp = Response(gz if use_gz else raw, content_type=ctype)
+    if use_gz: resp.headers["Content-Encoding"], resp.headers["Content-Length"], resp.headers["Vary"] = "gzip", str(len(gz)), "Accept-Encoding"
+    if cache_ctrl: resp.headers["Cache-Control"] = cache_ctrl
+    if cors: resp.headers["Access-Control-Allow-Origin"] = "*"
+    return resp
 
 @app.route("/data/<path:filename>")
 def serve_data_static(filename):
     """Phục vụ trực tiếp các file JSON tĩnh từ scanner/data/trade-journal/ cho Cloudflare Pages & Dashboard."""
     if filename == "market_bundle.json" and not hasattr(serve_data_static, "_mb"): setattr(serve_data_static, "_mb", print("  [Dashboard] ✅ Trình duyệt đã nạp MARKET_BUNDLE từ đĩa."))
-    file_path = os.path.join(_DASHBOARD_DATA_DIR, filename)
-    if not os.path.isfile(file_path):
-        return jsonify({"error": "not_found"}), 404
+    base_dir = os.path.realpath(_DASHBOARD_DATA_DIR)
+    file_path = os.path.realpath(os.path.join(base_dir, filename))
+    if (not file_path.startswith(base_dir + os.sep)) or not os.path.isfile(file_path): return jsonify({"error": "not_found"}), 404
+    if filename.lower().endswith(".json") and "gzip" in (request.headers.get("Accept-Encoding", "") or "").lower():
+        try:
+            st = os.stat(file_path)
+            if resp := _cached_gz_resp(f"d:{filename}", (st.st_mtime_ns, st.st_size), lambda: Path(file_path).read_bytes(), "application/json", cors=True):
+                return resp
+        except Exception: pass
     resp = send_from_directory(_DASHBOARD_DATA_DIR, filename, mimetype="application/json")
-    resp.headers["Access-Control-Allow-Origin"] = "*"
-    resp.headers["Cache-Control"] = "no-cache"
+    resp.headers["Access-Control-Allow-Origin"], resp.headers["Cache-Control"] = "*", "no-cache"
     return resp
 
 @app.route("/")
 def index():
-    return Response(DASHBOARD_HTML, mimetype="text/html")
+    return _cached_gz_resp("/", None, lambda: DASHBOARD_HTML.encode("utf-8"), "text/html; charset=utf-8", cache_ctrl=None)
 
 @app.route("/dashboard-main.js")
 def dashboard_main_js():
-    """JS chính của dashboard — tách khỏi DASHBOARD_HTML (xem giải thích ở khai báo
-    DASHBOARD_MAIN_JS phía dưới). __HMAP_COLS_CONFIG__/__TS_POOL_CONFIG__ được thay ở
-    đây (giống hệt logic .replace() cũ từng nằm trong index()), không đổi giá trị/format."""
-    js = (
-        DASHBOARD_MAIN_JS
-        .replace("__HMAP_COLS_CONFIG__", json.dumps(HMAP_COLS_CONFIG, ensure_ascii=False))
-        .replace("__TS_POOL_CONFIG__", json.dumps(TS_POOL_CONFIG, ensure_ascii=False))
-        .replace("__MARKET_HEALTH_TTL_SEC__", str(MARKET_HEALTH_TTL_SEC))
-        .replace("__SIGNAL_TTL_SEC__", str(SIGNAL_TTL_SEC))
-        .replace("__HEATMAP_LIVE_TTL_SEC__", str(HEATMAP_LIVE_TTL_SEC))
-    )
-    resp = Response(js, content_type="application/javascript; charset=utf-8")
-    resp.headers["Cache-Control"] = "no-cache"
-    return resp
+    """JS chính của dashboard — tách khỏi DASHBOARD_HTML; cache sẵn bản gốc + gzip trong RAM."""
+    def _build():
+        js = DASHBOARD_MAIN_JS
+        for k, v in (("__HMAP_COLS_CONFIG__", json.dumps(HMAP_COLS_CONFIG, ensure_ascii=False)), ("__TS_POOL_CONFIG__", json.dumps(TS_POOL_CONFIG, ensure_ascii=False)), ("__MARKET_HEALTH_TTL_SEC__", str(MARKET_HEALTH_TTL_SEC)), ("__SIGNAL_TTL_SEC__", str(SIGNAL_TTL_SEC)), ("__HEATMAP_LIVE_TTL_SEC__", str(HEATMAP_LIVE_TTL_SEC))):
+            js = js.replace(k, v)
+        return js.encode("utf-8")
+    return _cached_gz_resp("js", None, _build, "application/javascript; charset=utf-8")
 
 def start_dashboard(alerted_today_ref, history_cache_ref, cache_lock_ref,
                     fetch_heatmap_fn, signal_emoji_ref, signal_rank_ref,
@@ -2716,7 +2750,7 @@ JOURNAL_HTML = r"""<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0">
 <title>Note</title>
-<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&family=Barlow+Condensed:wght@600;700;800&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&family=Barlow+Condensed:wght@600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
 <style>
 :root{--bg:#f6f7fb;--surface:#fff;--surf2:#eef2f7;--border:#dbe2ec;--text:#111827;--muted:#6b7280;--accent:#1a56db;--green:#27a892;--red:#e02424;--font-mono:'IBM Plex Mono',monospace;--font-ui:'Barlow Condensed',sans-serif}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -2997,7 +3031,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 try{
   const _qp=new URLSearchParams(window.location.search);
   const _isPopout=_qp.get('chartPopout')==='1';
-  if(_isPopout)document.documentElement.classList.add('chart-popout-mode');
+  if(_isPopout){document.documentElement.classList.add('chart-popout-mode');if(_qp.get('embedded')==='1')document.documentElement.classList.add('chart-embedded');}
   const _pfSym=(_isPopout?(_qp.get('sym')||''):(localStorage.getItem('dashboard_lite_last_symbol')||'VNINDEX')).trim().toUpperCase();
   if(_pfSym){
     window.__liteChartPrefetch={
@@ -3010,7 +3044,7 @@ try{
 <!-- Preload thư viện chart ngay từ <head> để tải song song lúc parse HTML, thay vì đợi
      script cuối trang mới bắt đầu tải — giúp panel CHART vẽ sớm hơn. Self-host tại /app/static. -->
 <link rel="preload" as="script" href="/static/lightweight-charts.min.js">
-<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&family=Barlow+Condensed:wght@600;700;800&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&family=Barlow+Condensed:wght@600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
 <style>
 /* ═══════════════════════════════════════════
    VARIABLES & RESET
@@ -3248,26 +3282,31 @@ footer{text-align:center;padding:9px;color:var(--muted);font-size:10px;border-to
 .lite-chart-panel.collapsed .lite-chart-frame{display:none!important}
 /* Cửa sổ CHART popout: ẩn hết dashboard, chỉ hiện panel CHART. Dùng html.chart-popout-mode
    (gắn ở <head>, không phải body) để có hiệu lực ngay lần vẽ đầu, không đợi JS cuối trang. */
-html.chart-popout-mode,html.chart-popout-mode body{overflow:hidden!important}html.chart-popout-mode>body>header,
-html.chart-popout-mode #main-wrap>*:not(#lite-chart-panel):not(#overlay):not(#ts-nmod):not(#ts-kmod){display:none!important}
-html.chart-popout-mode #main-wrap{padding:8px}
-html.chart-popout-mode #lite-chart-popout-btn{display:none}html.chart-popout-mode .lite-chart-toggle-icon{transform:rotate(90deg)!important;color:var(--accent)!important}html.chart-popout-mode .lite-chart-panel .panel-hdr{cursor:default!important}
+html.chart-popout-mode:not(.popout-dash-view),html.chart-popout-mode:not(.popout-dash-view) body{overflow:hidden!important}html.chart-popout-mode>body>header,
+html.chart-popout-mode:not(.popout-dash-view) #main-wrap>*:not(#lite-chart-panel):not(#overlay):not(#ts-nmod):not(#ts-kmod){display:none!important}
+html.chart-popout-mode #main-wrap{padding:8px}#lite-popout-dash-btn,.popout-dash-bar{display:none}
+html.chart-popout-mode:not(.chart-embedded) #lite-popout-dash-btn{display:inline-flex}html.chart-popout-mode.popout-dash-view .popout-dash-bar{display:flex}
+html.chart-popout-mode #lite-chart-popout-btn,html.chart-popout-mode.popout-dash-view #hmap-popout-btn{display:none!important}
+html.chart-popout-mode.popout-dash-view #main-wrap{padding:46px 8px 8px!important}html.chart-popout-mode.popout-dash-view #lite-chart-panel{min-height:0!important}
+.popout-dash-bar{position:fixed;top:0;left:0;right:0;height:38px;z-index:1100;background:var(--surface);border-bottom:1px solid var(--border);padding:0 12px;gap:8px;align-items:center;justify-content:space-between;box-shadow:0 2px 8px rgba(15,23,42,.08)}
+.popout-dash-close{flex-shrink:0;background:none;border:1px solid var(--border);border-radius:6px;width:28px;height:28px;cursor:pointer;font-size:14px;color:var(--muted);display:inline-flex;align-items:center;justify-content:center;transition:all .15s}
+html.chart-popout-mode:not(.popout-dash-view) .lite-chart-toggle-icon{transform:rotate(90deg)!important;color:var(--accent)!important}html.chart-popout-mode:not(.popout-dash-view) .lite-chart-panel .panel-hdr{cursor:default!important}
 /* HTML gốc panel CHART luôn có sẵn class .collapsed (JS mới gỡ ra để mở) — vô hiệu hoá 2 rule
    ẩn của .collapsed ngay khi html.chart-popout-mode có mặt để panel luôn hiện mở sẵn, khỏi nháy
    thu/mở khi JS/mạng chậm. Dùng display:flex (không dùng revert) vì các con trực tiếp của
    .lite-chart-toolbar đều tự cần display:flex cho layout riêng. */
-html.chart-popout-mode .lite-chart-panel.collapsed .lite-chart-top-row>*:not(.panel-title),
-html.chart-popout-mode .lite-chart-panel.collapsed .lite-draw-toolbar{display:flex!important}
-html.chart-popout-mode .lite-chart-panel.collapsed .lite-chart-frame{display:block!important}
+html.chart-popout-mode:not(.popout-dash-view) .lite-chart-panel.collapsed .lite-chart-top-row>*:not(.panel-title),
+html.chart-popout-mode:not(.popout-dash-view) .lite-chart-panel.collapsed .lite-draw-toolbar{display:flex!important}
+html.chart-popout-mode:not(.popout-dash-view) .lite-chart-panel.collapsed .lite-chart-frame{display:block!important}
 /* Popout mọi kích thước: cho #lite-chart-panel cao bằng viewport còn lại, .lite-chart-frame
    tự giãn lấp phần sau toolbar bằng flexbox (thay vì height:720px cố định) — applyLitePaneLayout()
    đọc clientHeight thực tế để chia main/RSI/MACD. Rule mobile portrait bên dưới sẽ ghi đè. */
-html.chart-popout-mode #lite-chart-panel{
+html.chart-popout-mode:not(.popout-dash-view) #lite-chart-panel{
   display:flex;
   flex-direction:column;
   height:calc(100vh - 16px);
 }
-html.chart-popout-mode .lite-chart-frame{
+html.chart-popout-mode:not(.popout-dash-view) .lite-chart-frame{
   flex:1 1 auto;
   height:auto!important;
   max-height:none!important;
@@ -3505,7 +3544,7 @@ body:not(.key-nav) .lg-sym-item.lg-follow:hover,
 .ctab.on{background:var(--surface);color:var(--accent);border-color:var(--border);box-shadow:inset 0 -2px 0 var(--accent);font-weight:700}
 .ctab:hover:not(.on){color:var(--accent);background:#eef3ff}
 .closebtn{width:28px;height:28px;border-radius:4px;border:1px solid var(--border);background:var(--bg);color:var(--muted);font-size:16px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:all .15s}
-.closebtn:hover{background:var(--red);color:#fff;border-color:var(--red)}
+.closebtn:hover,#ts-kclose:hover,#ts-nclose:hover,.popout-dash-close:hover{background:var(--red);color:#fff;border-color:var(--red)}
 .pbody{flex:1;overflow:hidden;position:relative}
 .tpanel{position:absolute;inset:0;display:none}
 .tpanel.on{display:block}
@@ -3877,6 +3916,7 @@ body:not(.key-nav) .lg-sym-item.lg-follow:hover,
   </div>
 </header>
 
+<div class="popout-dash-bar" id="popout-dash-bar"><span style="font-weight:700;font-size:12px;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">⊞ Dashboard <span style="font-weight:400;color:var(--muted);margin-left:6px">Nhấn mã để đồng bộ Chart · Esc hoặc Shift+5 để quay lại</span></span><button type="button" class="popout-dash-close" id="popout-dash-close" title="Đóng Dashboard, quay về Chart (Esc / Shift+5)" aria-label="Đóng Dashboard">✕</button></div>
 <div class="wrap" id="main-wrap">
   <!-- INDICES (Mini Charts) -->
   <div class="panel indices-panel" style="display:none">
@@ -3946,7 +3986,7 @@ body:not(.key-nav) .lg-sym-item.lg-follow:hover,
             <input class="lite-chart-input" id="lite-chart-input" placeholder="Tìm" maxlength="10" spellcheck="false" lang="en" autocapitalize="characters" autocorrect="off" autocomplete="off" inputmode="text" translate="no">
           </div>
         <button class="lite-draw-btn lite-fav-btn" id="lite-fav-btn" title="Thêm/bỏ mã đang xem khỏi Favorite" aria-label="Thêm/bỏ mã đang xem khỏi Favorite">☆</button>
-        <button class="lite-draw-btn" id="lite-groups-toggle-btn" title="Danh sách nhóm ngành / mã" aria-label="Danh sách nhóm ngành / mã">☰</button>
+        <button class="lite-draw-btn" id="lite-groups-toggle-btn" title="Danh sách nhóm ngành / mã (Shift+F)" aria-label="Danh sách nhóm ngành / mã (Shift+F)">☰</button>
         <button class="lite-draw-btn" id="lite-vietstock-toggle-btn" title="Mở chart Vietstock (thay cho chart tự vẽ) — bấm chữ CHART để quay lại chart tự vẽ" aria-label="Mở chart Vietstock">V</button>
         <button class="lite-draw-btn" id="lite-fireant-toggle-btn" title="Mở chart Fireant (thay cho chart tự vẽ) — bấm chữ CHART để quay lại chart tự vẽ" aria-label="Mở chart Fireant">F</button>
         <div class="lite-tf-tabs" id="lite-chart-tf">
@@ -4108,6 +4148,7 @@ body:not(.key-nav) .lg-sym-item.lg-follow:hover,
           </div>
           <button class="lite-draw-btn" id="lite-chart-popout-align-btn" title="Vị trí Popout: Căn PHẢI (Bấm để đổi sang Trái)" aria-label="Đổi vị trí Popout">◨</button>
           <button class="lite-draw-btn" id="lite-chart-popout-btn" title="Mở CHART trong cửa sổ riêng" aria-label="Mở CHART trong cửa sổ riêng">⧉</button>
+          <button class="lite-draw-btn" id="lite-popout-dash-btn" title="Mở Dashboard in-frame (Shift+5)" aria-label="Mở Dashboard in-frame (Shift+5)">⊞</button>
         </div>
       </div>
       <span class="lite-chart-toggle-icon">▶</span>
@@ -7176,13 +7217,14 @@ function _liteTryOpenSearchOnKey(e){
   return true;
 }
 function _liteTryDesktopTfShortcut(e){
-  if(!window.matchMedia('(min-width:769px)').matches)return false;
   if(!e.shiftKey||e.metaKey||e.ctrlKey||e.altKey)return false;
   if(_liteTextEditPos||document.activeElement?.isContentEditable)return false;
   const tag=(document.activeElement?.tagName||'').toLowerCase();
   if(tag==='input'||tag==='textarea'||tag==='select')return false;
   
   const key=String(e.key||'').toLowerCase();
+  if(_isChartPopoutWindow&&(key==='%'||key==='5'||e.code==='Digit5'||e.code==='Numpad5')){e.preventDefault();e.stopPropagation();_togglePopoutDashView();return true;}
+  if(!window.matchMedia('(min-width:769px)').matches)return false;
   if(key==='q'){
     e.preventDefault();
     e.stopPropagation();
@@ -7194,6 +7236,7 @@ function _liteTryDesktopTfShortcut(e){
   }
   if(key==='#'||key==='3'||e.code==='Digit3'||e.code==='Numpad3'){e.preventDefault();e.stopPropagation();_toggleTradeSidebar();DOM.liteChartFrame?.focus();return true;}
   if(key==='$'||key==='4'||e.code==='Digit4'||e.code==='Numpad4'){e.preventDefault();e.stopPropagation();_openKqkdModal(1);return true;}
+  if((key==='f'||e.code==='KeyF')&&_isChartPanelOpen){e.preventDefault();e.stopPropagation();DOM.lgToggleBtn?.click();DOM.liteChartFrame?.focus();return true;}
   const tfMap={d:'1D',w:'1W',e:'1M','!':'15m','@':'1h','1':'15m','2':'1h',Digit1:'15m',Digit2:'1h'};
   const tf=tfMap[key]||tfMap[e.code];
   if(!tf)return false;
@@ -7356,7 +7399,7 @@ let _marketBundle=null;
 async function _loadMarketBundle(retryCount=0){
   if(!_marketBundle&&window.parent!==window&&window.parent._marketBundle){_marketBundle=window.parent._marketBundle;window._marketBundle=_marketBundle;return;}
   try{
-    const j=await fetch('/data/market_bundle.json?t='+Date.now()).then(r=>r.json()).catch(()=>fetch('/api/market_bundle?t='+Date.now()).then(r=>r.json()));
+    const j=await fetch('/data/market_bundle.json?t='+Date.now()).then(r=>{if(!r.ok)throw 0;return r.json();});
     if(j&&j.symbols&&Object.keys(j.symbols).length>0){
       _marketBundle=j.symbols;window._marketBundle=_marketBundle;
       if(_liteSymbol&&(!_liteData||!_liteData.length)) loadLiteChart(_liteSymbol);
@@ -7717,7 +7760,7 @@ function bindLiteChartControls(){
   });
   document.addEventListener('keydown',e=>{
     if(_liteTryDesktopTfShortcut(e))return;
-    if((!_isChartPopoutWindow&&!_litePointerInside)||_liteTextEditPos)return;
+    if((!(_isChartPopoutWindow&&!document.documentElement.classList.contains('popout-dash-view'))&&!_litePointerInside)||_liteTextEditPos)return;
     const tag=(document.activeElement?.tagName||'').toLowerCase();
     if(tag==='input'||tag==='textarea')return;
     if(e.key==='ArrowLeft'||e.key==='ArrowRight'){
@@ -8036,7 +8079,7 @@ function _hmapDesktopClick(sym){
   if(_hmapClickTimer)clearTimeout(_hmapClickTimer);
   _hmapClickTimer=setTimeout(()=>{
     _jumpLiteChart(sym);
-    if(_isChartPanelOpen||(_chartPopoutWin&&!_chartPopoutWin.closed)||(Date.now()-_popoutPulse<2500))return;
+    if(_isChartPanelOpen||_isChartPopoutWindow||(_chartPopoutWin&&!_chartPopoutWin.closed)||(Date.now()-_popoutPulse<2500))return;
     openChart(sym);
   },220);
 }
@@ -9182,17 +9225,16 @@ DOM.triHdr.addEventListener('click',e=>{
     }
   }
 });
-// Mặc định mở tab Mrk Health — phải gọi triActivateTab() (không chỉ set class) để kích hoạt mktInitOnce(), nếu không sẽ kẹt "Đang tải...".
-triActivateTab('health');
+// Mặc định mở tab Mrk Health — gọi trong init() (và khi mở view Dashboard trên popout) để tránh tranh kết nối lúc mới tải trang.
 DOM.hmapToggle.addEventListener('click',e=>{
   // Control trong header (nút MARKET/VNINDEX/FOLLOW, ô tìm mã, popout...) vẫn bấm bình thường — chỉ coi là bấm để thu/mở khi không trúng control.
   if(e.target.closest('button,input,.hmap-search-wrap,#hmap-status'))return;
   DOM.hmapPanel.classList.toggle('collapsed');
 });
 DOM.liteChartToggle.addEventListener('click',e=>{
-  if(_isChartPopoutWindow)return;
+  if(_isChartPopoutWindow&&!document.documentElement.classList.contains('popout-dash-view'))return;
   // Control trong thanh công cụ vẫn bấm bình thường khi thẻ mở (#lite-fav-btn phải nằm trong loại trừ).
-  if(e.target.closest('.lite-chart-search-wrap,.lite-tf-tabs,.lite-indicators,.lite-draw-toolbar,#lite-fav-btn,#lite-groups-toggle-btn,#lite-trade-sidebar-btn,#lite-vietstock-toggle-btn,#lite-fireant-toggle-btn,.panel-title'))return;
+  if(e.target.closest('.lite-chart-search-wrap,.lite-tf-tabs,.lite-indicators,.lite-draw-toolbar,#lite-fav-btn,#lite-groups-toggle-btn,#lite-trade-sidebar-btn,#lite-vietstock-toggle-btn,#lite-fireant-toggle-btn,#lite-popout-dash-btn,.panel-title'))return;
   const collapsed=DOM.liteChartPanel.classList.toggle('collapsed');
   _isChartPanelOpen=!collapsed;
   if(_isChartPanelOpen){
@@ -9723,10 +9765,8 @@ $('journal-open-btn').addEventListener('click',()=>{
   DOM.journalOverlay.classList.add('on');
   document.body.style.overflow='hidden';
 });
-function closeJournal(){
-  DOM.journalOverlay.classList.remove('on');
-  if(!DOM.overlay.classList.contains('on'))document.body.style.overflow='';
-}
+function _focusParentBody(){try{window.focus();document.body.tabIndex=-1;document.body.style.outline='none';document.body.focus({preventScroll:true});}catch(e){}}
+function closeJournal(){DOM.journalOverlay.classList.remove('on');if(!DOM.overlay.classList.contains('on'))document.body.style.overflow='';_focusParentBody();}
 DOM.journalOverlay.addEventListener('click',e=>{if(e.target===DOM.journalOverlay)closeJournal();});
 // POPUP — tab activation (dùng chung cho cả 3 header)
 function _activateTab(tab){
@@ -9794,7 +9834,8 @@ function closePopup(){
   document.body.style.overflow='';document.documentElement.style.overflow='';
   DOM.edgeZone.classList.remove('on');
   DOM.mobClose.style.display='none';
-  requestAnimationFrame(()=>{pbox.style.visibility='';pbox.style.animation='';});
+  _focusParentBody();
+  requestAnimationFrame(()=>{pbox.style.visibility='';pbox.style.animation='';_focusParentBody();});
 }
 // Close buttons
 $('popup-close-btn').addEventListener('click',closePopup);
@@ -10178,7 +10219,7 @@ function _tsOpenNews(url,title,forceReader=false){
     _msg('Trang báo này chặn nhúng trực tiếp. Nhấn <b>Mở web ↗</b> ở góc trên để đọc.');
   }).catch(()=>{if(_tsModUrl===url)_msg('Không tải được nội dung. Nhấn <b>Mở web ↗</b> ở góc trên.');});
 }
-function _tsCloseNews(){const f=$('ts-nfrm');_tsModUrl='';$('ts-nmod')?.classList.remove('on');if(f){f.removeAttribute('srcdoc');f.src='about:blank';}}
+function _tsCloseNews(){const f=$('ts-nfrm');_tsModUrl='';$('ts-nmod')?.classList.remove('on');if(f){f.removeAttribute('srcdoc');f.src='about:blank';}_focusParentBody();}
 $('ts-tabs')?.addEventListener('click',e=>{const b=e.target.closest('.ts-tab');if(b)_tsSetTab(b.dataset.tsTab);});
 $('ts-pane-news')?.addEventListener('click',e=>{
   const t=e.target,a=t.closest('a.ts-news-item'),c=t.closest('.ts-news-cat');
@@ -10676,8 +10717,27 @@ function openChartPopout(){
   _chartPopoutWin=_openMaximizedWindow(url,'ChartPopout',w,h,0,0,'scrollbars=yes',align);
   if(!_chartPopoutWin){alert('Trình duyệt chặn popup!');return;}
 }
-document.getElementById('lite-chart-popout-align-btn')?.addEventListener('click',togglePopoutAlign);
-['lite-chart-popout-btn','hmap-popout-btn'].forEach(id=>document.getElementById(id)?.addEventListener('click',openChartPopout));
+let _popoutHealthAt=0;
+function _togglePopoutDashView(force){
+  if(!_isChartPopoutWindow||location.search.includes('embedded=1'))return;
+  const root=document.documentElement,on=typeof force==='boolean'?force:!root.classList.contains('popout-dash-view');
+  root.classList.toggle('popout-dash-view',on);window.scrollTo(0,0);
+  DOM.liteChartPanel.classList.toggle('collapsed',on);_isChartPanelOpen=!on;
+  if(on){if(Date.now()-_popoutHealthAt>60000){_popoutHealthAt=Date.now();fetchHealth();}if(!_mktLoaded)triActivateTab('health');else if(Date.now()-_lastMktAt>=MKT_AUTO_REFRESH_MS)mktRefreshAll();}
+  requestAnimationFrame(()=>{
+    if(on){if(_healthFullHistory.length)_healthRenderWindow();mktRerenderVisible();if(DOM.triTabs?.querySelector('.tri-tab.on')?.dataset.tab==='treemap')renderTreemap(window._lastHmapData||{});}
+    else{if(_liteData.length){applyLitePaneLayout();renderLiteIndicators(true);setLiteRightOffset();}else{_liteApplyChartSizes();resizeLiteDrawCanvas();redrawLiteDrawings();}DOM.liteChartFrame?.focus();}
+  });
+}
+$('lite-chart-popout-align-btn')?.addEventListener('click',togglePopoutAlign);
+['lite-chart-popout-btn','hmap-popout-btn'].forEach(id=>$(id)?.addEventListener('click',openChartPopout));
+$('lite-popout-dash-btn')?.addEventListener('click',()=>_togglePopoutDashView());$('popout-dash-close')?.addEventListener('click',()=>_togglePopoutDashView(false));
+document.addEventListener('keydown',e=>{
+  if(!_isChartPopoutWindow||e.key!=='Escape')return;
+  const inDash=document.documentElement.classList.contains('popout-dash-view'),inEmbed=window.parent!==window&&location.search.includes('embedded=1');
+  if((!inDash&&!inEmbed)||_liteTextEditPos||['input','textarea','select'].includes((e.target?.tagName||'').toLowerCase())||['overlay','journal-overlay','ts-nmod','ts-kmod'].some(id=>$(id)?.classList.contains('on'))||_liteSelectedId!=null||_liteLinePending||_liteChannelPending||_liteArcPending||_liteZigzagPending)return;
+  e.preventDefault();if(inDash)_togglePopoutDashView(false);else{try{document.activeElement?.blur();window.parent?.closePopup?window.parent.closePopup():window.parent.postMessage({type:'POPUP_CLOSE'},'*');}catch(err){window.parent.postMessage({type:'POPUP_CLOSE'},'*');}}
+},true);
 function _onPopoutSyncMessage(e){
   if(!e||!e.data)return;
   const d=e.data;
@@ -10705,8 +10765,7 @@ function _onPopoutSyncMessage(e){
   }else if(d.type==='JOURNAL_SYM_DBLCLICK'&&d.symbol){
     const sym=String(d.symbol).toUpperCase().trim();
     if(sym)openChart(sym);
-  }else if(d.type==='JOURNAL_CLOSE'){
-    closeJournal();
+  }else if(d.type==='JOURNAL_CLOSE'){closeJournal();}else if(d.type==='POPUP_CLOSE'){closePopup();
   }else if(d.type==='CHART_EMBED_SYM_CHANGE'&&d.symbol){
     const s=String(d.symbol).toUpperCase().trim();
     if(!s)return;
@@ -10753,7 +10812,7 @@ async function init(){
   if(_isChartPopoutWindow){
     await _loadMarketBundle();
     loadLiteChart(_liteSymbol);
-    DOM.liteChartFrame?.focus();
+    if(!location.search.includes('embedded=1'))DOM.liteChartFrame?.focus();
     await Promise.all([fetchSigs(),fetchHmap(),_loadStockInfoBundle()]);
     _lgFillMissingQuotes(true);
     setInterval(fetchSigs,SIG_TTL*1000);
@@ -10762,8 +10821,8 @@ async function init(){
   }
   await _loadMarketBundle();
   loadLiteChart(_liteSymbol);
-  await loadConfig();
-  await Promise.all([fetchSigs(),fetchHmap(),fetchHealth(),loadAlerts(),pollAlertFeed(false),_loadStockInfoBundle()]);
+  await Promise.all([loadConfig(),fetchSigs(),fetchHmap(),fetchHealth(),loadAlerts(),pollAlertFeed(false),_loadStockInfoBundle()]);
+  triActivateTab('health');
   _lgFillMissingQuotes(true);
   setInterval(fetchSigs,SIG_TTL*1000);
   setInterval(fetchHealth,HEALTH_TTL*1000);
